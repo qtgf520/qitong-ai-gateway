@@ -90,6 +90,34 @@ object GatewayScheduler {
         }
     }
 
+    /** v1.275 启动用 speed_history 预热 healthCache：重启后立即可看历史通道图标，无需等 30s 真测速 */
+    fun warmupFromHistory(database: com.qitong.gateway.db.Database) {
+        runCatching {
+            val rows = database.getLatestSpeedHistoryPerModel()
+            var n = 0
+            synchronized(healthCache) {
+                rows.forEach { h ->
+                    if (healthCache.containsKey(h.modelKey)) return@forEach
+                    val cnt = java.lang.Integer.bitCount(h.channelMask)
+                    healthCache[h.modelKey] = ModelHealth(
+                        modelId = h.modelKey.substringAfter("::", h.modelKey),
+                        providerId = h.providerId,
+                        latencyMs = h.totalMs.toLong(),
+                        ttftMs = h.ttftMs.toLong(),
+                        tps = h.tps,
+                        totalMs = h.totalMs.toLong(),
+                        lastCheckTime = h.measuredAt,
+                        isHealthy = h.success,
+                        channelCount = cnt,
+                        channelMask = h.channelMask
+                    )
+                    n++
+                }
+            }
+            if (n > 0) println("[Gateway] history warmup healthCache: " + n)
+        }.onFailure { println("warmup failed: " + it.message) }
+    }
+
     /** ★ v1.255 故障切换状态快照 */
     fun bestSnapshot(): Map<String, Any?> = mapOf(
         "bestModelKey" to bestModelKey,

@@ -1374,6 +1374,23 @@ class Database(private val dbPath: String) {
         )
     }
 
+    /** ★ v1.275 每模型最近一条测速记录（启动预热 healthCache 用，零网络开销） */
+    fun getLatestSpeedHistoryPerModel(): List<SpeedHistory> =
+        query("SELECT * FROM speed_history WHERE id IN (SELECT MAX(id) FROM speed_history GROUP BY model_key)").map {
+            SpeedHistory(
+                id = (it["id"] as Number).toLong(),
+                modelKey = it["model_key"] as? String ?: "",
+                modelName = it["model_name"] as? String ?: "",
+                providerId = (it["provider_id"] as? Number)?.toLong() ?: 0,
+                ttftMs = (it["ttft_ms"] as? Number)?.toInt() ?: 0,
+                tps = (it["tps"] as? Number)?.toDouble() ?: 0.0,
+                totalMs = (it["total_ms"] as? Number)?.toInt() ?: 0,
+                success = (it["success"] as? Number)?.toInt() == 1,
+                measuredAt = (it["measured_at"] as? Number)?.toLong() ?: 0,
+                channelMask = (it["channel_mask"] as? Number)?.toInt() ?: 0
+            )
+        }
+
     fun getSpeedHistoryByModel(modelKey: String, limit: Int = 50): List<SpeedHistory> =
         query("SELECT * FROM speed_history WHERE model_key=? ORDER BY id DESC LIMIT $limit", modelKey).map {
             SpeedHistory(
@@ -2727,7 +2744,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
  val logs = listOf(
-                        Triple("v1.274", "实测通道落库", "修复 speed_history 表无 channel_mask 列导致测速排行重启后丢失通道图标；新增字段+DDL+迁移+写入+读取，测速页与首页通道展示永久一致。"),
+                                Triple("v1.275", "重启不丢状态", "修复重启后测速排行显示自相矛盾（有通道图标却标未测速）：内存健康缓存为空时 lastHealthy/耗时/通道数全部回落落库历史，首页与测速页永久一致。"),
+                Triple("v1.274", "实测通道落库", "修复 speed_history 表无 channel_mask 列导致测速排行重启后丢失通道图标；新增字段+DDL+迁移+写入+读取，测速页与首页通道展示永久一致。"),
                 Triple("v1.273", "多模态通道真探针：测速/首页统一显示「真测通的」通道图标", "①根因：probeModality 的音频/视频探测是假的——直接返回 model.supportsAudio/supportsVideo 能力声明值，只有 vision 有真实 PNG 探针；且 refreshHealthCache 只在文本失败时才补测多模态，文本通了通道数恒为 1，用户永远看不到多模态实测结果。②重写 probeModality 为三模态真实探针：vision 用 1x1 PNG、audio 用 60ms 静音 WAV(input_audio)、video 用 1 帧极简 MP4(video_url)，全部内联 base64、max_tokens=8、零外部依赖零磁盘IO；非 2xx/网络异常一律判不通（宁严勿虚报）。③ModelHealth 新增 channelMask 位掩码(1文/2图/4音/8视)+hasChannel，healthCacheSnapshot 输出 channelMask/channelCount。④refreshHealthCache 与 speedTestOneModel 改为多模态全量实测（声明支持即真测），通道数=Integer.bitCount(mask)。⑤前端：测速排行模态列改按实测 mask 三态渲染（绿=实测通过/红=声明支持但上游不接受/灰=未声明未测），首页模型排行榜新增「实测通道」列与测速页完全同步。"),
 Triple("v1.272", "上下文预算压缩引擎：修「长文撑爆 context_length 导致机器人突然不回」", "①根因：QQ/微信多轮历史只按条数裁剪（QQ HISTORY_MAX=10→20 条；微信硬编码 20 条），不看 token 数量，用户贴长文（代码/日志）时轻易突破几万 token 撑爆上下文窗口，表现为机器人不回或回空。②新增 sandbox/ContextCompressor.kt：本地 token 估算（CJK 1 字≈1 token、其余 4 字符≈1 token，偏保守）+ 6000 token 预算触发 + 保留最近 6 条原文、更早消息本地结构化拼接摘要以 system 插回开头，全程纯本地零 token 成本。③接入 QQ 群聊/私聊、微信单聊 askModel 历史快照点，条数上限与 token 预算双重裁剪，压缩摘要持久化 memory_summaries 表（qq_group/wx_c2c 分 tag）。④防退化：旧摘要再压缩原样继承，不层层嵌套。"),
 Triple("v1.271", "context_window 根因修复：同步模型时写入上游真实上下文窗口（修「668 个模型全被 4096 占位值污染」）", "①根因定位：syncProviderModels 里 addModel 未传 contextWindow，AiModel.contextWindow 默认值 4096 生效，新同步的模型一律被写成 4096。此前唯一填了真实值 100,000,000 的 deepseek-ai/deepseek-v4.1-flash 处于停用状态，其余 668 个模型全是占位值，长对话被硬截断、模型不断丢上文。②修复：同步时从上游 /v1/models 响应里提取真实窗口，兼容 OpenAI 的 context_window / context_length / max_context_length / max_tokens 四种字段名；上游未返回任何窗口字段时才兜底 4096。③影响范围：仅影响新同步的模型（getModelByKey 判重只拦新增，不更新已存在模型）；已存在的 668 个模型需在下次同步时由判重逻辑决定是否更新，或手动触发全量同步。"),

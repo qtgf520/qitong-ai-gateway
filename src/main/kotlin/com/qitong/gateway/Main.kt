@@ -185,6 +185,8 @@ fun main(args: Array<String>) {
     runCatching { com.qitong.gateway.http.LinuxSystemManager.ensureQtaiTerminal() }
 
     val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+    // ★ v1.275 启动即用 speed_history 预热 healthCache（零网络零token），消除重启后 30s 测速空白
+    try { GatewayScheduler.warmupFromHistory(database) } catch (e: Exception) { println("warmup err: " + e.message) }
     if (database.getConfig("auto_failover", "true").toBoolean()) {
         scope.launch {
             // ★ v1.262 延迟 30s 再测速：等服务完全就绪、避开启动瞬间业务高峰，防测速抢占上游配额
@@ -252,7 +254,7 @@ fun Application.moduleGateway(database: Database) {
             val healthJson = buildJsonObject {
                 put("status", JsonPrimitive("ok"))
                 put("service", JsonPrimitive("qitong-ai-gateway-docker"))
-                put("version", JsonPrimitive("1.274"))
+                put("version", JsonPrimitive("1.275"))
                 put("running", JsonPrimitive(true))
                 put("port", JsonPrimitive(System.getenv("GATEWAY_PORT")?.toIntOrNull() ?: 18889))
                 put("failover", JsonPrimitive(database.getConfig("auto_failover", "true").toBoolean()))
@@ -933,6 +935,9 @@ fun Application.moduleWeb(database: Database) {
                         "tps" to ((h?.get("tps") as? Number)?.toDouble() ?: 0.0),
                         "totalMs" to ((h?.get("totalMs") as? Number)?.toLong() ?: -1L),
                         "lastCheckTime" to ((h?.get("lastCheckTime") as? Number)?.toLong() ?: 0L),
+                        // ★ v1.275 补齐通道字段（与 /api/speedtest/models 对齐，供外部与调试消费）
+                        "channelMask" to ((h?.get("channelMask") as? Number)?.toInt() ?: 0),
+                        "channelCount" to ((h?.get("channelCount") as? Number)?.toInt() ?: 0),
                         "measured" to (h != null)
                     )
                 }.sortedWith(compareByDescending<Map<String, Any?>> { it["isHealthy"] == true }
@@ -3545,7 +3550,7 @@ fun Application.moduleWeb(database: Database) {
             val user = call.requireAuth(database) ?: return@get
             val isAdmin = user.role == "admin"
             val data = buildJsonObject {
-                put("version", JsonPrimitive("1.274"))
+                put("version", JsonPrimitive("1.275"))
                 put("exportedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("username", JsonPrimitive(user.username))
                 // 服务商（admin全量，用户自己的+公用）
@@ -4389,7 +4394,7 @@ fun Application.moduleWeb(database: Database) {
                 put("code", JsonPrimitive(0)); put("msg", JsonPrimitive("ok"))
                 put("data", buildJsonObject {
                     put("status", JsonPrimitive("ok"))
-                    put("version", JsonPrimitive("1.274"))
+                    put("version", JsonPrimitive("1.275"))
                     put("isAdmin", JsonPrimitive(isAdmin))  // ★ v1.166 前端据此隐藏普通用户的启停按钮
                     // running：管理员=全局网关状态；普通用户=自己的API开关(api_enabled)
                     val userRunning = if (isAdmin) GatewayProxy.running

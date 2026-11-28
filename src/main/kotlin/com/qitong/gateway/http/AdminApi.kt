@@ -639,14 +639,14 @@ private fun providerToMap(p: Provider) = mapOf(
                 "supportsVision" to m.supportsVision,
                 "supportsAudio" to m.supportsAudio,
                 "supportsVideo" to m.supportsVideo,
-                // 上次测速结果（无测速记录时 h 为 null）
-                "lastHealthy" to (h?.isHealthy ?: false),
-                "lastTtftMs" to (h?.ttftMs ?: -1L),
-                "lastTps" to (h?.tps ?: 0.0),
-                "lastTotalMs" to (h?.totalMs ?: -1L),
-                "lastCheckTime" to (h?.lastCheckTime ?: 0L),
+                // 上次测速结果：★v1.275 内存无记录（刚重启）时全部字段回落落库历史，避免"有通道图标却显示未测速"的自相矛盾
+                "lastHealthy" to (h?.isHealthy ?: (lastHist?.success ?: false)),
+                "lastTtftMs" to (h?.ttftMs ?: (lastHist?.ttftMs?.toLong() ?: -1L)),
+                "lastTps" to (h?.tps ?: (lastHist?.tps ?: 0.0)),
+                "lastTotalMs" to (h?.totalMs ?: (lastHist?.totalMs?.toLong() ?: -1L)),
+                "lastCheckTime" to (h?.lastCheckTime ?: (lastHist?.measuredAt ?: 0L)),
                 // ★ v1.270 上次测速真实通过的通道数（healthCache.channelCount，实测写入；0=未测或全失败）
-                "lastChannelCount" to (h?.channelCount ?: 0),
+                "lastChannelCount" to (h?.channelCount ?: (lastHist?.let { cnt -> var c = 0; var m = cnt.channelMask; while (m > 0) { c += m and 1; m = m shr 1 }; c } ?: 0)),
                 // ★ v1.273 上次测速真实通过的通道位掩码（1=文本 2=图片 4=语音 8=视频），前端据此类目精确打勾
                 "lastChannelMask" to (h?.channelMask ?: (lastHist?.channelMask ?: 0))
             )

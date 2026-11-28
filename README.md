@@ -224,6 +224,11 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.275
+- **修复**：测速状态历史回落不完整。v1.274 只把 `channelMask` 从 `speed_history` 回落，`lastHealthy/tTFT/TPS/总耗时/检测时间/通道数` 在缓存为空时仍返回默认值，导致「有通道图标却显示未测速」的自相矛盾。v1.275 将 `/api/speedtest/models` 全部字段在缓存缺失时统一从最近一条历史记录回落。
+- **优化（根治）**：启动时用 `speed_history` 预热 `healthCache`（`GatewayScheduler.warmupFromHistory`），零网络请求、零 token 消耗，进程重启后**立刻**可见历史通道图标与可用状态，彻底消除原来 30 秒自动测速前的「测速排行/首页空白窗口」。日志可查 `[Gateway] history warmup healthCache: N`。
+- **对齐**：`/api/speedtest/rank` 补齐 `channelMask`/`channelCount` 字段，与 `/api/speedtest/models` 返回结构一致。
+
 ### v1.274
 **实测通道落库（修「重启后测速排行通道图标全丢」）**：
 - **缺陷**：`speed_history` 表建表时就没有 `channel_mask` 列，v1.273 的通道掩码只存内存 `healthCache`，进程重启即归零，测速页「实测通道」列全部变灰，与首页快照不一致。
