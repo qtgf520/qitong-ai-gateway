@@ -224,6 +224,17 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.274
+**实测通道落库（修「重启后测速排行通道图标全丢」）**：
+- **缺陷**：`speed_history` 表建表时就没有 `channel_mask` 列，v1.273 的通道掩码只存内存 `healthCache`，进程重启即归零，测速页「实测通道」列全部变灰，与首页快照不一致。
+- **修复**：`SpeedHistory` 新增 `channelMask` 字段；`speed_history` 表新增 `channel_mask` 列（含老库 `ALTER TABLE` 自动迁移）；`addSpeedHistory` 写入、`getSpeedHistoryByModel` 读出；`GatewayScheduler` 测速落库时带 `channelMask`。
+- **回落逻辑**：`getSpeedTestModels` 在内存无记录时回落最近一条落库历史，重启后仍能正确显示上次实测通过的通道。
+### v1.273
+**多模态通道真探针（测速/首页统一显示「真测通的」通道图标）**：
+- **根因**：`probeModality` 的音频/视频探测是假的——直接返回 `supportsAudio`/`supportsVideo` 能力声明值，只有 vision 有真实 PNG 探针；且 `refreshHealthCache` 只在文本失败时才补测多模态。
+- **重写 `probeModality`**：三模态真实探针（vision=1x1 PNG、audio=60ms 静音 WAV、video=1 帧极简 MP4），全部内联 base64、`max_tokens=8`、零外部依赖；非 2xx/网络异常一律判不通（宁严勿虚报）。
+- **`ModelHealth` 新增 `channelMask` 位掩码**（1文/2图/4音/8视）+ `hasChannel`；`refreshHealthCache` 与 `speedTestOneModel` 改为多模态全量实测。
+- **前端**：测速排行模态列按实测 mask 三态渲染（绿=实测通过/红=声明支持但上游不接受/灰=未声明未测），首页模型排行榜新增「实测通道」列与测速页完全同步。
 ### v1.272
 **上下文预算压缩引擎 ContextCompressor（修「长文撑爆 context_length 导致机器人不回」）**：
 
