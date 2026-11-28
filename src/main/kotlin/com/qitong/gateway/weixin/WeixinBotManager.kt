@@ -754,6 +754,20 @@ object WeixinBotManager {
             //   上一轮异常/中断可能遗留尾部 user（防止 user→user 串台）；锁内快照防并发 ConcurrentModificationException
             synchronized(hist) {
                 while (hist.isNotEmpty() && hist.last().first == "user") hist.removeAt(hist.size - 1)
+                // ★ v1.272 上下文预算压缩（对齐 AstrBot Auto Context Compression / QQ 侧）：
+                //   老版只按 20 条裁剪，用户发长文（代码/日志）时 20 条可撑爆上游 context_length → 模型 400 不回
+                val compressedSummary = try {
+                    com.qitong.gateway.sandbox.ContextCompressor.trimAndCompress(
+                        hist, maxPairs = 20,
+                        budget = com.qitong.gateway.sandbox.ContextCompressor.DEFAULT_TOKEN_BUDGET
+                    )
+                } catch (e: Exception) { null }
+                if (!compressedSummary.isNullOrBlank()) {
+                    try {
+                        val dbRef = db
+                        if (userId > 0 && dbRef != null) dbRef.addMemorySummary(userId, compressedSummary.take(2000), "wx_c2c")
+                    } catch (_: Exception) { }
+                }
                 hist.forEach { (r, c) -> msgs.put(JSONObject().put("role", r).put("content", c)) }
                 hist.add("user" to userText)
                 msgs.put(JSONObject().put("role", "user").put("content", userText))

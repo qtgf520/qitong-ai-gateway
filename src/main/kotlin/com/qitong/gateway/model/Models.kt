@@ -194,7 +194,7 @@ data class GatewayConfig(
 data class GatewayStatus(
     val status: String = "ok",
     val service: String = "qitong-ai-gateway-docker",
-    val version: String = "1.271",
+    val version: String = "1.272",
     val running: Boolean = true,
     val port: Int,
     val failover: Boolean,

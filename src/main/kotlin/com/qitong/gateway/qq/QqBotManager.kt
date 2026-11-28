@@ -2117,6 +2117,22 @@ if (t.startsWith("终端 ", true) || t.startsWith("执行 ", true) || t.startsWi
         //      上一条回复写回时若尾部已不是自己这条 user → 放弃写入，避免 assistant 交错错乱
         synchronized(hist) {
             while (hist.isNotEmpty() && hist.last().first == "user") hist.removeAt(hist.size - 1)
+            // ★ v1.272 上下文预算压缩（参考 AstrBot Auto Context Compression）：
+            //   历史 token 超预算时先把旧消息本地压缩成摘要，防止长文撑爆上游上下文窗口
+            //   （根因：老版只按条数裁剪，用户发长文时代码/日志会撑爆 context_length → 模型报 400 不回）
+            val compressedSummary = try {
+                com.qitong.gateway.sandbox.ContextCompressor.trimAndCompress(
+                    hist, maxPairs = HISTORY_MAX * 2,
+                    budget = com.qitong.gateway.sandbox.ContextCompressor.DEFAULT_TOKEN_BUDGET
+                )
+            } catch (e: Exception) { null }
+            // 压缩产生的摘要持久化到记忆摘要表（跨重启不丢关键上下文），异步轻量写
+            if (!compressedSummary.isNullOrBlank()) {
+                try {
+                    val summTag = if (groupOpenid.isNotBlank()) "qq_group:$groupOpenid" else "qq_c2c"
+                    if (effUserId > 0) db.addMemorySummary(effUserId, compressedSummary.take(2000), summTag)
+                } catch (_: Exception) { }
+            }
             hist.forEach { (role, c) -> msgs.put(JSONObject().put("role", role).put("content", c)) }
             hist.add("user" to userText)
             msgs.put(JSONObject().put("role", "user").put("content", userText))
