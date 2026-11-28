@@ -86,7 +86,12 @@
      ```
      认证：`Authorization: Bearer <remote中的token>`（remote URL 里 `用户名:token@`，取冒号后到 @ 前的部分）
      ⚠️ tag 统一带 `v` 前缀（v1.N），不要建无前缀的 `1.N`（踩过坑：无前缀会重复+难管理）
-  4. 这样 GitHub Releases 页会全版本可见，Watch 用户收到更新通知
+   4. 这样 GitHub Releases 页会全版本可见，Watch 用户收到更新通知
+   - ⚠️ **中转 push 禁用 `git push --mirror`**（v1.272 踩坑：本地直连 TLS 失败后改服务器 bundle 中转，`--mirror` 以 bundle 为准强制同步，bundle 只含当前版本对象 → 远端 267 个历史 tag 被全部删除）。正确做法：
+     - 只恢复正常推送：`git push origin master` + `git push origin v1.N`（增量，不删别的）
+     - 若必须用 bundle 中转，bundle 必须 `git bundle create x.bundle --all`（含全部分支与 tag），push 前先 `git bundle verify` 确认「records a complete history」
+     - 误删后的恢复：完整 bundle `git clone --bare` 成临时仓 → `git push --mirror` 用它（此时含全部对象才能安全 mirror）→ 完事 `rm -rf` 临时仓
+   - ⚠️ **Release API 认证用 python3 urllib 遍历 .git-credentials 多条凭据逐条试**（v1.272 踩坑：`sed` 从多行凭据提取会把 token 截断导致 401 Bad credentials；服务器上有多条 github.com 凭据，取能用的那条）
 
 ---
 
