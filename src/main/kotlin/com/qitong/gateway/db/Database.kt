@@ -154,7 +154,8 @@ class Database(private val dbPath: String) {
                     tps REAL NOT NULL,
                     total_ms INTEGER NOT NULL,
                     success INTEGER NOT NULL,
-                    measured_at INTEGER NOT NULL
+                    measured_at INTEGER NOT NULL,
+                    channel_mask INTEGER NOT NULL DEFAULT 0
                 )"""
             )
             // 路由规则
@@ -200,6 +201,7 @@ class Database(private val dbPath: String) {
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN supports_audio INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN supports_video INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { st.executeUpdate("ALTER TABLE speed_history ADD COLUMN channel_mask INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE models ADD COLUMN weight INTEGER NOT NULL DEFAULT 50") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE routing_rule ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { st.executeUpdate("ALTER TABLE api_keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
@@ -1367,8 +1369,8 @@ class Database(private val dbPath: String) {
 
     fun addSpeedHistory(s: SpeedHistory) {
         stmt(
-            "INSERT INTO speed_history (model_key,model_name,provider_id,ttft_ms,tps,total_ms,success,measured_at) VALUES (?,?,?,?,?,?,?,?)",
-            s.modelKey, s.modelName, s.providerId, s.ttftMs, s.tps, s.totalMs, if (s.success) 1 else 0, s.measuredAt
+            "INSERT INTO speed_history (model_key,model_name,provider_id,ttft_ms,tps,total_ms,success,measured_at,channel_mask) VALUES (?,?,?,?,?,?,?,?,?)",
+            s.modelKey, s.modelName, s.providerId, s.ttftMs, s.tps, s.totalMs, if (s.success) 1 else 0, s.measuredAt, s.channelMask
         )
     }
 
@@ -1383,7 +1385,8 @@ class Database(private val dbPath: String) {
                 tps = (it["tps"] as? Number)?.toDouble() ?: 0.0,
                 totalMs = (it["total_ms"] as? Number)?.toInt() ?: 0,
                 success = (it["success"] as? Number)?.toInt() == 1,
-                measuredAt = (it["measured_at"] as? Number)?.toLong() ?: 0
+                measuredAt = (it["measured_at"] as? Number)?.toLong() ?: 0,
+                channelMask = (it["channel_mask"] as? Number)?.toInt() ?: 0
             )
         }
 
@@ -2724,6 +2727,8 @@ fun updateUserLogin(id: Long) {
     }
     fun seedUpdateLogsIfEmpty() {
  val logs = listOf(
+                        Triple("v1.274", "实测通道落库", "修复 speed_history 表无 channel_mask 列导致测速排行重启后丢失通道图标；新增字段+DDL+迁移+写入+读取，测速页与首页通道展示永久一致。"),
+                Triple("v1.273", "多模态通道真探针：测速/首页统一显示「真测通的」通道图标", "①根因：probeModality 的音频/视频探测是假的——直接返回 model.supportsAudio/supportsVideo 能力声明值，只有 vision 有真实 PNG 探针；且 refreshHealthCache 只在文本失败时才补测多模态，文本通了通道数恒为 1，用户永远看不到多模态实测结果。②重写 probeModality 为三模态真实探针：vision 用 1x1 PNG、audio 用 60ms 静音 WAV(input_audio)、video 用 1 帧极简 MP4(video_url)，全部内联 base64、max_tokens=8、零外部依赖零磁盘IO；非 2xx/网络异常一律判不通（宁严勿虚报）。③ModelHealth 新增 channelMask 位掩码(1文/2图/4音/8视)+hasChannel，healthCacheSnapshot 输出 channelMask/channelCount。④refreshHealthCache 与 speedTestOneModel 改为多模态全量实测（声明支持即真测），通道数=Integer.bitCount(mask)。⑤前端：测速排行模态列改按实测 mask 三态渲染（绿=实测通过/红=声明支持但上游不接受/灰=未声明未测），首页模型排行榜新增「实测通道」列与测速页完全同步。"),
 Triple("v1.272", "上下文预算压缩引擎：修「长文撑爆 context_length 导致机器人突然不回」", "①根因：QQ/微信多轮历史只按条数裁剪（QQ HISTORY_MAX=10→20 条；微信硬编码 20 条），不看 token 数量，用户贴长文（代码/日志）时轻易突破几万 token 撑爆上下文窗口，表现为机器人不回或回空。②新增 sandbox/ContextCompressor.kt：本地 token 估算（CJK 1 字≈1 token、其余 4 字符≈1 token，偏保守）+ 6000 token 预算触发 + 保留最近 6 条原文、更早消息本地结构化拼接摘要以 system 插回开头，全程纯本地零 token 成本。③接入 QQ 群聊/私聊、微信单聊 askModel 历史快照点，条数上限与 token 预算双重裁剪，压缩摘要持久化 memory_summaries 表（qq_group/wx_c2c 分 tag）。④防退化：旧摘要再压缩原样继承，不层层嵌套。"),
 Triple("v1.271", "context_window 根因修复：同步模型时写入上游真实上下文窗口（修「668 个模型全被 4096 占位值污染」）", "①根因定位：syncProviderModels 里 addModel 未传 contextWindow，AiModel.contextWindow 默认值 4096 生效，新同步的模型一律被写成 4096。此前唯一填了真实值 100,000,000 的 deepseek-ai/deepseek-v4.1-flash 处于停用状态，其余 668 个模型全是占位值，长对话被硬截断、模型不断丢上文。②修复：同步时从上游 /v1/models 响应里提取真实窗口，兼容 OpenAI 的 context_window / context_length / max_context_length / max_tokens 四种字段名；上游未返回任何窗口字段时才兜底 4096。③影响范围：仅影响新同步的模型（getModelByKey 判重只拦新增，不更新已存在模型）；已存在的 668 个模型需在下次同步时由判重逻辑决定是否更新，或手动触发全量同步。"),
 Triple("v1.270", "测速通道判定落地：真实通道数 + 通道级自动启停", "①通道数改为真实实测值：文本/图片/语音/视频各算一个通道，只统计真正测通的，测速失败不再虚报 N 通道（原先 1+能力声明硬算，导致失败也显示通道）。②自动启用条件改按通道判定：任一通道通 且 当前停用 → 自动启用；全通道不通且连续 2 次才自动停用（防误杀）。③healthCache 新增 channelCount 字段，测速页/首页排行刷新后仍能显示真实通过的通道数。"),

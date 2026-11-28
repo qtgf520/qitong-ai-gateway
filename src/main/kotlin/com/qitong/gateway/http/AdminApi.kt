@@ -531,7 +531,8 @@ private fun providerToMap(p: Provider) = mapOf(
                 if (attempt < 2) kotlinx.coroutines.delay(400)
             }
             channelResults["text"] = textHealth.isHealthy
-            // ★ 多模态通道补测（仅当模型声明支持时）：用最小图片/音频探针验证通道是否真通
+            // ★ 多模态通道补测（仅当模型声明支持时）：用最小图片/音频/视频探针验证通道是否真通
+            //   ★ v1.273 文本通了也照测，保证测速页/首页能显示真实测通的模态图标
             if (model.supportsVision) {
                 visionOk = runCatching { GatewayScheduler.probeModality(model, provider, "vision") }.getOrDefault(false)
                 channelResults["vision"] = visionOk
@@ -549,9 +550,15 @@ private fun providerToMap(p: Provider) = mapOf(
         //   文本通道也算一个通道；任一通道通 = 模型可用
         val anyChannelOk = textHealth.isHealthy || visionOk || audioOk || videoOk
         val channelCount = (if (textHealth.isHealthy) 1 else 0) + (if (visionOk) 1 else 0) + (if (audioOk) 1 else 0) + (if (videoOk) 1 else 0)
-        println("[SpeedTest] ${providerId}::$modelId 通道结果 text=${textHealth.isHealthy} vision=$visionOk audio=$audioOk video=$videoOk → 可用=$anyChannelOk($channelCount 通道)")
+        // ★ v1.273 通道位掩码（前端渲染真实测通的模态图标）
+        var channelMask = 0
+        if (textHealth.isHealthy) channelMask = channelMask or GatewayScheduler.ChBit.TEXT
+        if (visionOk) channelMask = channelMask or GatewayScheduler.ChBit.VISION
+        if (audioOk) channelMask = channelMask or GatewayScheduler.ChBit.AUDIO
+        if (videoOk) channelMask = channelMask or GatewayScheduler.ChBit.VIDEO
+        println("[SpeedTest] ${providerId}::$modelId 通道结果 text=${textHealth.isHealthy} vision=$visionOk audio=$audioOk video=$videoOk → 可用=$anyChannelOk($channelCount 通道 mask=$channelMask)")
         // 健康缓存以「任一通道通」为准（这样故障转移/排行榜能反映真实可用性）
-        val h = textHealth.copy(isHealthy = anyChannelOk, channelCount = channelCount)
+        val h = textHealth.copy(isHealthy = anyChannelOk, channelCount = channelCount, channelMask = channelMask)
         synchronized(GatewayScheduler.healthCache) {
             GatewayScheduler.healthCache[GatewayScheduler.routeKey(model.providerId, model.modelId)] = h
         }
@@ -601,6 +608,7 @@ private fun providerToMap(p: Provider) = mapOf(
             "latencyMs" to (if (h.isHealthy) textHealth.totalMs else -1),
             "isHealthy" to anyChannelOk,
             "channelCount" to channelCount,
+            "channelMask" to channelMask,
             "channelDetail" to channelResults,
             "enabled" to finalEnabled,
             "msg" to (if (anyChannelOk) "测速通过（${channelCount} 通道）" else "全部通道不可用")
@@ -615,7 +623,10 @@ private fun providerToMap(p: Provider) = mapOf(
         else all.filter { it.isPublic }
         return visible.map { m ->
             val p = database.getProviderById(m.providerId)
-            val h = GatewayScheduler.healthCache[GatewayScheduler.routeKey(m.providerId, m.modelId)]
+            val key = GatewayScheduler.routeKey(m.providerId, m.modelId)
+            val h = GatewayScheduler.healthCache[key]
+            // ★ v1.274 内存无记录（如刚重启）时回落最近一次落库的测速历史，保证测速页不因重启丢失实测通道
+            val lastHist = if (h == null) runCatching { database.getSpeedHistoryByModel(key, 1).firstOrNull() }.getOrNull() else null
             mapOf(
                 "id" to m.id,
                 "modelId" to m.modelId,
@@ -635,7 +646,9 @@ private fun providerToMap(p: Provider) = mapOf(
                 "lastTotalMs" to (h?.totalMs ?: -1L),
                 "lastCheckTime" to (h?.lastCheckTime ?: 0L),
                 // ★ v1.270 上次测速真实通过的通道数（healthCache.channelCount，实测写入；0=未测或全失败）
-                "lastChannelCount" to (h?.channelCount ?: 0)
+                "lastChannelCount" to (h?.channelCount ?: 0),
+                // ★ v1.273 上次测速真实通过的通道位掩码（1=文本 2=图片 4=语音 8=视频），前端据此类目精确打勾
+                "lastChannelMask" to (h?.channelMask ?: (lastHist?.channelMask ?: 0))
             )
         }
     }

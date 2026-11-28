@@ -160,10 +160,20 @@ api('/api/status').then(function(r){
   // 模型排行榜（三指标 + 全部已启用模型 + 点灯=强制切换）
   var rankRows = '';
   // ★ v1.267 状态徽章：正常/冷却中/失败/待测速 四态可辨（原只有「正常/待测速」，测过但失败的也显示待测速，看不出能不能用）
+  // ★ v1.273 状态徽章追加「实测通道图标」：首页与测速排行同步，一看就知道这个模型真测通了哪几个通道（🖼🎤🎬，灰=不通）
+  function chTags(h){
+    var mask = (h && h.isHealthy) ? (h.channelMask||0) : 0;
+    var t = [];
+    t.push((mask&1) ? '<span class="badge green" title="文本：实测通过">📝</span>' : '<span style="color:var(--muted)" title="文本：未测通">📝</span>');
+    t.push((mask&2) ? '<span class="badge green" title="图片：实测通过">🖼</span>' : '<span style="color:var(--muted)" title="图片：未测通/未声明">🖼</span>');
+    t.push((mask&4) ? '<span class="badge green" title="语音：实测通过">🎤</span>' : '<span style="color:var(--muted)" title="语音：未测通/未声明">🎤</span>');
+    t.push((mask&8) ? '<span class="badge green" title="视频：实测通过">🎬</span>' : '<span style="color:var(--muted)" title="视频：未测通/未声明">🎬</span>');
+    return '<span style="white-space:nowrap">' + t.join('') + '</span>';
+  }
   function statusBadge(h){
     if(!h) return '<span class="badge gray" title="从未测速">待测速</span>';
     if(h.coolingDown) return '<span class="badge amber" title="失败后冷却中，暂不参与故障转移">⏳ 冷却中</span>';
-    if(h.isHealthy) return '<span class="badge green" title="最近测速通过">✅ 可用</span>';
+    if(h.isHealthy) return '<span class="badge green" title="最近测速通过（'+(h.channelCount||1)+' 通道）">✅ 可用</span>';
     return '<span class="badge red" title="最近测速失败（见测速排行可重测）">❌ 失败</span>';
   }
   var pool = st.forcedPool || [];
@@ -188,7 +198,7 @@ api('/api/status').then(function(r){
    var poolDot = '<span class="pool-dot ' + dotCls + '" title="' + dotTitle + '" onclick="forceSwitchModel(\'' + key.replace(/'/g, '') + '\')" style="cursor:pointer"></span>';
    var poolBtn = '<button class="btn-ghost ' + (inPool ? 'danger' : '') + '" style="padding:2px 8px;font-size:12px" onclick="toggleForcedModel(\'' + key.replace(/'/g, '') + '\')">' + (inPool ? '移出池' : '加入池') + '</button>';
    var activeBadge = isServed ? ' <span class="badge cyan">实际服务中</span>' : (isActive && !runtimeKey ? ' <span class="badge green">强制</span>' : '');
-   rankRows += '<tr><td>' + poolDot + '</td><td>' + (i+1) + '</td><td>' + esc(mid) + activeBadge + '</td><td>P' + esc(pid) + '</td><td>' + ttft + '</td><td>' + tps + '</td><td>' + lat + '</td><td>' + statusBadge(h) + '</td><td>' + poolBtn + '</td></tr>';
+    rankRows += '<tr><td>' + poolDot + '</td><td>' + (i+1) + '</td><td>' + esc(mid) + activeBadge + '</td><td>P' + esc(pid) + '</td><td>' + ttft + '</td><td>' + tps + '</td><td>' + lat + '</td><td>' + statusBadge(h) + '</td><td>' + chTags(h) + '</td><td>' + poolBtn + '</td></tr>';
   });
   // 强制故障池（★ v1.166 表格化展示对齐测速排行榜：序号/模型/服务商/状态/操作列，每个模型独立一行，▲▼/灯/移出按钮分开独立）
   var poolHtml;
@@ -283,8 +293,8 @@ api('/api/status').then(function(r){
     '</div>',
     '<div class="card bal-card"><div class="grid grid-3" style="margin:0"><div class="stat"><div class="num" style="color:var(--green)">¥' + ((st.balance||0)).toFixed(2) + '</div><div class="lbl">我的余额</div></div><div class="stat"><div class="num" style="font-size:18px">' + esc(st.role||'') + '</div><div class="lbl">当前身份</div></div></div></div>',
     poolHtml,
-    '<div class="card"><h3>模型排行榜 <span style="font-size:12px;color:var(--muted)">（点击 灯加入/移出强制故障池，多选支持自动故障转移）</span></h3><div class="table-wrap"><table><thead><tr><th>池</th><th>#</th><th>模型ID</th><th>服务商</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>状态</th><th>强制池</th></tr></thead><tbody>' +
-     (rankRows || '<tr><td colspan="9" style="text-align:center;color:var(--muted)">暂无启用模型，请先在服务商页添加并同步</td></tr>') +
+    '<div class="card"><h3>模型排行榜 <span style="font-size:12px;color:var(--muted)">（点击 灯加入/移出强制故障池，多选支持自动故障转移）</span></h3><div class="table-wrap"><table><thead><tr><th>池</th><th>#</th><th>模型ID</th><th>服务商</th><th>TTFT</th><th>TPS</th><th>总耗时</th><th>状态</th><th title="📝文本 🖼图片 🎤语音 🎬视频 · 绿色=真实测通">实测通道</th><th>强制池</th></tr></thead><tbody>' +
+     (rankRows || '<tr><td colspan="10" style="text-align:center;color:var(--muted)">暂无启用模型，请先在服务商页添加并同步</td></tr>') +
     '</tbody></table></div></div>'
    ].join('');
    // ★ v1.125 系统动态实时流（调用/故障转移/测速事件）

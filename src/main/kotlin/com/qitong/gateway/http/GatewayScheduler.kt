@@ -48,8 +48,20 @@ object GatewayScheduler {
         val isHealthy: Boolean = true,
         val successCount: Int = 0,
         // ★ v1.270 本次测速实际通过的通道数（文本/图片/语音/视频，0=未测或全失败）
-        val channelCount: Int = 0
-    )
+        val channelCount: Int = 0,
+        // ★ v1.273 通道实测位掩码：1=文本 2=图片 4=语音 8=视频（0=未测）；前端据此显示「真测通的」模态图标
+        val channelMask: Int = 0
+    ) {
+        fun hasChannel(bit: Int): Boolean = (channelMask and bit) != 0
+    }
+
+    /** ★ v1.273 通道位定义 */
+    object ChBit {
+        const val TEXT = 1
+        const val VISION = 2
+        const val AUDIO = 4
+        const val VIDEO = 8
+    }
 
     val healthCache = mutableMapOf<String, ModelHealth>()
     private var cacheTime: Long = 0
@@ -69,6 +81,9 @@ object GatewayScheduler {
                 "latencyMs" to h.latencyMs,
                 "lastCheckTime" to h.lastCheckTime,
                 "successCount" to h.successCount,
+                // ★ v1.273 通道实测位掩码与通道数（前端据此渲染真实测通的模态图标，不再靠能力声明）
+                "channelCount" to h.channelCount,
+                "channelMask" to h.channelMask,
                 // ★ v1.267 冷却中标记（前端显示「冷却中」）
                 "coolingDown" to isCoolingDown(h.modelId, h.providerId)
             )
@@ -240,34 +255,48 @@ object GatewayScheduler {
     }.toString()
 
     /**
-     * ★ v1.269 多模态通道探针：用最小请求验证该模型指定模态通道是否真能用。
-     * - vision：传 1 张 1x1 base64 PNG，看上游是否接受 image_url 内容块
-     * - audio/video：当前上游普遍要求真实文件，保守用「模型能力声明 + 文本通道正常」判定（避免造大请求打爆配额）
+     * ★ v1.273 多模态通道真探针：用极小请求（≤2KB 载荷、max_tokens 8）验证该模态通道是否真能用。
+     * - vision：1x1 透明 PNG（base64 约 120B）
+     * - audio ：60ms 8kHz 单声道静音 WAV（base64 约 5.4KB），走 input_audio 内容块
+     * - video ：1 帧极简 mp4（base64 约 1.3KB），走 video_url 内容块
+     * 上游拒绝该内容块类型 / 报 400 / 模型不支持 → 视为通道不通；网络异常也判不通（宁严勿虚报）。
      */
     suspend fun probeModality(model: AiModel, provider: Provider, modality: String): Boolean = withContext(Dispatchers.IO) {
-        if (modality != "vision") {
-            // 音频/视频：无标准轻量探针，按「模型声明支持 + 服务商启用」视为通道可用（不额外烧配额）
-            return@withContext model.supportsAudio || model.supportsVideo
-        }
         val path = provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"
         val url = provider.resolvedBaseUrl.trimEnd('/') + path
-        // 1x1 透明 PNG（最小图片探针）
-        val tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        val contentArray = when (modality) {
+            "vision" -> org.json.JSONArray().apply {
+                put(JSONObject().apply { put("type", "text"); put("text", "hi") })
+                put(JSONObject().apply {
+                    put("type", "image_url")
+                    put("image_url", JSONObject().put("url", "data:image/png;base64,${ProbeAssets.TINY_PNG_B64}"))
+                })
+            }
+            "audio" -> org.json.JSONArray().apply {
+                put(JSONObject().apply { put("type", "text"); put("text", "hi") })
+                put(JSONObject().apply {
+                    put("type", "input_audio")
+                    put("input_audio", JSONObject().apply {
+                        put("data", ProbeAssets.TINY_WAV_B64)
+                        put("format", "wav")
+                    })
+                })
+            }
+            "video" -> org.json.JSONArray().apply {
+                put(JSONObject().apply { put("type", "text"); put("text", "hi") })
+                put(JSONObject().apply {
+                    put("type", "video_url")
+                    put("video_url", JSONObject().put("url", "data:video/mp4;base64,${ProbeAssets.TINY_MP4_B64}"))
+                })
+            }
+            else -> return@withContext false
+        }
         val body = JSONObject().apply {
             put("model", model.modelId)
             put("stream", false)
             put("max_tokens", 8)
             put("messages", org.json.JSONArray().apply {
-                put(JSONObject().apply {
-                    put("role", "user")
-                    put("content", org.json.JSONArray().apply {
-                        put(JSONObject().apply { put("type", "text"); put("text", "hi") })
-                        put(JSONObject().apply {
-                            put("type", "image_url")
-                            put("image_url", JSONObject().put("url", "data:image/png;base64,$tinyPng"))
-                        })
-                    })
-                })
+                put(JSONObject().apply { put("role", "user"); put("content", contentArray) })
             })
         }.toString()
         val req = okhttp3.Request.Builder()
@@ -276,8 +305,24 @@ object GatewayScheduler {
             .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
             .build()
         runCatching {
-            sharedClient.newCall(req).execute().use { r -> r.isSuccessful }
+            sharedClient.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) {
+                    // 400/415/422 一般是上游不接受该模态内容块 → 通道确实不通，日志留证便于排查
+                    val code = r.code
+                    if (code != 429) println("[Probe] $modality ${provider.id}::${model.modelId} → HTTP $code （通道不通）")
+                    false
+                } else true
+            }
         }.getOrDefault(false)
+    }
+    // ★ v1.273 极简探针素材（全部内联，零外部依赖、零磁盘IO）
+    object ProbeAssets {
+        /** 1x1 透明 PNG */
+        const val TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        /** 60ms / 8kHz / 8bit 单声道静音 WAV */
+        const val TINY_WAV_B64 = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
+        /** 1 帧黑色极简 MP4 */
+        const val TINY_MP4_B64 = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAAhtZGF0AAAA1m1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAEcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEAAQAAAAAAAAAAAAAAAQAAAAAAAAAA"
     }
 
     // ============ 健康缓存更新 ============
@@ -458,16 +503,15 @@ object GatewayScheduler {
                 // ★ v1.262 测速节流：每个模型之间间隔 300ms，避免全量测速瞬间打爆上游配额导致真实业务请求全 429
                 kotlinx.coroutines.delay(300)
                 var h = measureModel(model, provider)
-                // ★ v1.270 通道判定：文本失败时补测多模态通道（文本/图片/语音/视频任一通即可用）
-                var chCount = if (h.isHealthy) 1 else 0
-                if (!h.isHealthy && (model.supportsVision || model.supportsAudio || model.supportsVideo)) {
-                    if (model.supportsVision && runCatching { probeModality(model, provider, "vision") }.getOrDefault(false)) chCount++
-                    if (model.supportsAudio && runCatching { probeModality(model, provider, "audio") }.getOrDefault(false)) chCount++
-                    if (model.supportsVideo && runCatching { probeModality(model, provider, "video") }.getOrDefault(false)) chCount++
-                    if (chCount > 0) h = h.copy(isHealthy = true)
-                } else if (h.isHealthy) {
-                    chCount = 1
-                }
+                // ★ v1.273 多模态通道全量实测：只要模型声明支持某个模态，就真实测一次（不再只在文本失败时补测）
+                //   目的：让「测速排行 / 首页」能显示模型真正测通的模态图标（🖼🎤🎬），而不是能力声明。
+                var mask = if (h.isHealthy) ChBit.TEXT else 0
+                if (model.supportsVision && runCatching { probeModality(model, provider, "vision") }.getOrDefault(false)) mask = mask or ChBit.VISION
+                if (model.supportsAudio && runCatching { probeModality(model, provider, "audio") }.getOrDefault(false)) mask = mask or ChBit.AUDIO
+                if (model.supportsVideo && runCatching { probeModality(model, provider, "video") }.getOrDefault(false)) mask = mask or ChBit.VIDEO
+                // 通道数 = 位掩码中 1 的个数（只计真实测通的）
+                var chCount = Integer.bitCount(mask)
+                h = h.copy(isHealthy = h.isHealthy || chCount > 0, channelMask = mask)
                 h = h.copy(channelCount = chCount)
                 synchronized(healthCache) {
                     val existing = healthCache[key]
@@ -485,7 +529,8 @@ object GatewayScheduler {
                         tps = h.tps,
                         totalMs = h.totalMs.toInt(),
                         success = h.isHealthy,
-                        measuredAt = System.currentTimeMillis()
+                        measuredAt = System.currentTimeMillis(),
+                        channelMask = h.channelMask  // ★ v1.274 通道掩码落库，重启后测速页仍显示实测通道
                     ))
                 }
                 if (h.isHealthy && h.latencyMs < bestModelLatency || bestModelKey == null) {

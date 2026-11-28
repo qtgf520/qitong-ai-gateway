@@ -104,7 +104,9 @@ data class SpeedHistory(
     val tps: Double,
     val totalMs: Int,
     val success: Boolean,
-    val measuredAt: Long = System.currentTimeMillis()
+    val measuredAt: Long = System.currentTimeMillis(),
+    // ★ v1.274 实测通道位掩码（1=文本 2=图片 4=语音 8=视频），落库后重启仍可显示
+    val channelMask: Int = 0
 )
 
 /** 路由规则（对齐 routing_rule 表） */
@@ -194,7 +196,7 @@ data class GatewayConfig(
 data class GatewayStatus(
     val status: String = "ok",
     val service: String = "qitong-ai-gateway-docker",
-    val version: String = "1.272",
+    val version: String = "1.274",
     val running: Boolean = true,
     val port: Int,
     val failover: Boolean,

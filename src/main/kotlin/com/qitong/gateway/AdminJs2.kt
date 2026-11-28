@@ -413,11 +413,16 @@ function loadSpeedModels(){
       } else {
         lastSt = '<span class="badge gray">未测过</span>';
       }
-      // ★ v1.262 模态标记；★v1.268 「任一模态满足即为可用模型」——文本恒有，所以任何模型都算"可启动"
-      var modText = '<span class="badge blue" title="文本能力（恒有）">📝</span>';
-      var modImg = m.supportsVision ? '<span class="badge green" title="图片理解">🖼</span>' : '<span style="color:var(--muted)">—</span>';
-      var modAudio = m.supportsAudio ? '<span class="badge green" title="语音/音频">🎤</span>' : '<span style="color:var(--muted)">—</span>';
-      var modVideo = m.supportsVideo ? '<span class="badge green" title="视频理解">🎬</span>' : '<span style="color:var(--muted)">—</span>';
+      // ★ v1.262 模态标记；★v1.273 改为「按实测结果打勾」：只有真实测通的通道才亮，未测/未通显示暗灰
+      //   mask 位：1=文本 2=图片 4=语音 8=视频（后端 healthCache.channelMask）
+      var mk = (last && m.lastHealthy) ? (m.lastChannelMask||0) : 0;
+      var modText  = (mk&1) ? '<span class="badge green" title="文本通道：实测通过">📝</span>' : (last ? '<span class="badge red" title="文本通道：实测失败">📝</span>' : '<span style="color:var(--muted)" title="文本通道：未测">📝</span>');
+      var modImg   = !m.supportsVision ? '<span style="color:var(--muted)" title="该模型未声明图片能力">—</span>'
+                     : ((mk&2) ? '<span class="badge green" title="图片通道：实测通过">🖼</span>' : '<span class="badge red" title="图片通道：实测不通（声明支持但上游不接受）">🖼</span>');
+      var modAudio = !m.supportsAudio ? '<span style="color:var(--muted)" title="该模型未声明语音能力">—</span>'
+                     : ((mk&4) ? '<span class="badge green" title="语音通道：实测通过">🎤</span>' : '<span class="badge red" title="语音通道：实测不通（声明支持但上游不接受）">🎤</span>');
+      var modVideo = !m.supportsVideo ? '<span style="color:var(--muted)" title="该模型未声明视频能力">—</span>'
+                     : ((mk&8) ? '<span class="badge green" title="视频通道：实测通过">🎬</span>' : '<span class="badge red" title="视频通道：实测不通（声明支持但上游不接受）">🎬</span>');
       // ★ v1.270 通道数只认「真实测速通过」的结果（不再按能力声明虚算，避免测速失败还显示 N通道）
       var cc = (last && m.lastHealthy) ? (m.lastChannelCount||1) : 0;
       var modSummary = cc>0
