@@ -224,6 +224,13 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.271
+**context_window 根因修复：同步模型时写入上游真实上下文窗口（修「668 个模型全被 4096 占位值污染」）**：
+
+- **根因定位**：`syncProviderModels` 里 `addModel` 未传 `contextWindow`，`AiModel.contextWindow` 默认值 4096 生效，新同步的模型一律被写成 4096。此前唯一填了真实值 100,000,000 的 `deepseek-ai/deepseek-v4.1-flash` 处于停用状态，其余 668 个模型全是占位值，长对话被硬截断、模型不断丢上文。
+- **修复**：同步时从上游 `/v1/models` 响应里提取真实窗口，兼容 OpenAI 的 `context_window` / `context_length` / `max_context_length` / `max_tokens` 四种字段名；上游未返回任何窗口字段时才兜底 4096。新同步的模型携带真实值，不再被默认值污染。
+- **影响范围**：仅影响**新同步**的模型（`getModelByKey` 判重只拦新增，不更新已存在模型）；已存在的 668 个模型需在下次同步时由判重逻辑决定是否更新，或手动触发全量同步。
+
 ### v1.270
 **测速通道判定落地：真实通道数 + 通道级自动启停（修「测速失败仍显示 N 通道」「自动启停不生效」）**：
 

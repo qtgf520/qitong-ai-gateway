@@ -450,7 +450,20 @@ private fun providerToMap(p: Provider) = mapOf(
                         val modelId = obj["id"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: continue
                         val display = obj["display_name"]?.jsonPrimitive?.content ?: obj["name"]?.jsonPrimitive?.content ?: modelId
                         if (database.getModelByKey(providerId, modelId) == null) {
-                            database.addModel(AiModel(providerId = providerId, modelId = modelId, displayName = display, syncStatus = "Synced"))
+                            // ★ v1.271 根因修复：上游 /v1/models 返回里提取真实 context_window，
+                            //   不再用 AiModel 默认值 4096（旧版 668 个模型全被 4096 占位值污染，
+                            //   导致长对话被硬截断、模型不断丢上文）。
+                            //   兼容 OpenAI 的 context_length / max_context_length / max_tokens 三种字段名。
+                            val ctxRaw = obj["context_window"]?.jsonPrimitive?.content
+                                ?: obj["context_length"]?.jsonPrimitive?.content
+                                ?: obj["max_context_length"]?.jsonPrimitive?.content
+                                ?: obj["max_tokens"]?.jsonPrimitive?.content
+                            val ctx = ctxRaw?.toIntOrNull()?.takeIf { it > 0 } ?: 4096
+                            database.addModel(AiModel(
+                                providerId = providerId, modelId = modelId,
+                                displayName = display, syncStatus = "Synced",
+                                contextWindow = ctx
+                            ))
                             count++
                         }
                     }
