@@ -185,3 +185,9 @@
 
 > 文档版本：v1.1（2026-10-25 建立，v1.231 补充：C7/C8 Database 私有方法 + JsonPrimitive.isBoolean、F10/F11 文件管理器假空 + 布尔解析、N13/N14 开关失效 + 停用模型不进队列）
 > 更新规则：每次踩新坑、改流程，第一时间补进本文件并 git 提交。
+
+## v1.275 测速状态重启空白（已根治）
+- **现象**：网关重启后测速排行/首页通道图标与可用状态空白，要等 30 秒自动测速才出现。
+- **根因**：healthCache 是纯内存，重启即空；`Main.kt` 自动测速有 30s 延迟（v1.262 设计，防抢上游配额），这段窗口无数据。v1.274 的回落只覆盖 channelMask，其它字段（lastHealthy/lastCheckTime/ttft/tps）仍返回默认值，造成「有图标却显示未测速」自相矛盾。
+- **修复**：①`AdminApi` 的 getModelSpeedStatus 全字段回落 speed_history；②`Database.getLatestSpeedHistoryPerModel()` 取每模型最近一条；③`GatewayScheduler.warmupFromHistory()` 在 Ktor 监听前用历史预热 healthCache（零网络零 token），日志 `[Gateway] history warmup healthCache: N`；④rank 接口补齐 channelMask/channelCount。
+- **验证**：重启 14s 后 46 模型 lastCheckTime=0 的数量为 0，通道图标立即显示。
