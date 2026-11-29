@@ -611,7 +611,10 @@ private fun providerToMap(p: Provider) = mapOf(
             "channelMask" to channelMask,
             "channelDetail" to channelResults,
             "enabled" to finalEnabled,
-            "msg" to (if (anyChannelOk) "测速通过（${channelCount} 通道）" else "全部通道不可用")
+            "failReason" to textHealth.failReason,
+            "msg" to (if (anyChannelOk) "测速通过（${channelCount} 通道）"
+                else if (textHealth.failReason.isNotEmpty()) "不可用：${textHealth.failReason}"
+                else "全部通道不可用")
         )
     }
 
@@ -648,7 +651,9 @@ private fun providerToMap(p: Provider) = mapOf(
                 // ★ v1.270 上次测速真实通过的通道数（healthCache.channelCount，实测写入；0=未测或全失败）
                 "lastChannelCount" to (h?.channelCount ?: (lastHist?.let { cnt -> var c = 0; var m = cnt.channelMask; while (m > 0) { c += m and 1; m = m shr 1 }; c } ?: 0)),
                 // ★ v1.273 上次测速真实通过的通道位掩码（1=文本 2=图片 4=语音 8=视频），前端据此类目精确打勾
-                "lastChannelMask" to (h?.channelMask ?: (lastHist?.channelMask ?: 0))
+                "lastChannelMask" to (h?.channelMask ?: (lastHist?.channelMask ?: 0)),
+                // ★ v1.276 上次测速失败原因（地域限制/鉴权失败/超时…），刷新后仍能看到人话原因
+                "lastFailReason" to (h?.failReason ?: "")
             )
         }
     }
@@ -710,6 +715,8 @@ private fun providerToMap(p: Provider) = mapOf(
                 "totalMs" to h.totalMs,
                 "latencyMs" to (if (ok) h.totalMs else -1),
                 "isHealthy" to ok,
+                // ★ v1.276 携带失败原因（地域限制/鉴权失败/超时/连接失败…），前端显示人话原因而非笼统"失败"
+                "failReason" to h.failReason,
                 "enabled" to (if (ok) true else if (autoClose) false else model.isEnabled)
             ))
         }

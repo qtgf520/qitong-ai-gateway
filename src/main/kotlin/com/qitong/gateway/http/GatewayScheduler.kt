@@ -50,7 +50,9 @@ object GatewayScheduler {
         // ★ v1.270 本次测速实际通过的通道数（文本/图片/语音/视频，0=未测或全失败）
         val channelCount: Int = 0,
         // ★ v1.273 通道实测位掩码：1=文本 2=图片 4=语音 8=视频（0=未测）；前端据此显示「真测通的」模态图标
-        val channelMask: Int = 0
+        val channelMask: Int = 0,
+        // ★ v1.276 测速失败原因（"地域限制" / "鉴权失败" / "超时" / "连接失败"等），空=正常
+        val failReason: String = ""
     ) {
         fun hasChannel(bit: Int): Boolean = (channelMask and bit) != 0
     }
@@ -85,7 +87,9 @@ object GatewayScheduler {
                 "channelCount" to h.channelCount,
                 "channelMask" to h.channelMask,
                 // ★ v1.267 冷却中标记（前端显示「冷却中」）
-                "coolingDown" to isCoolingDown(h.modelId, h.providerId)
+                "coolingDown" to isCoolingDown(h.modelId, h.providerId),
+                // ★ v1.276 失败原因（地域限制/鉴权失败/超时…）
+                "failReason" to h.failReason
             )
         }
     }
@@ -185,15 +189,21 @@ object GatewayScheduler {
 
         try {
             val resp = runCatching { sharedClient.newCall(request).execute() }.getOrNull()
-            if (resp == null) return@withContext failedHealth(model.modelId, model.providerId)
+            if (resp == null) return@withContext failedHealth(model.modelId, model.providerId, "连接失败")
 
             resp.use { r ->
-                if (!r.isSuccessful) return@withContext failedHealth(model.modelId, model.providerId)
+                if (!r.isSuccessful) {
+                    // ★ v1.276 识别上游拒绝原因（地域限制/鉴权/限流等），供前端展示人话提示
+                    val errBody = runCatching { r.body?.string() ?: "" }.getOrDefault("")
+                    val reason = classifyFailReason(r.code, errBody)
+                    println("[SpeedTest] ${model.providerId}::${model.modelId} 上游拒绝 http=${r.code} 原因=$reason")
+                    return@withContext failedHealth(model.modelId, model.providerId, reason)
+                }
                 httpOk = true
 
                 val contentType = r.header("Content-Type", "") ?: ""
                 val isSSE = "text/event-stream" in contentType
-                val body_ = r.body ?: return@withContext failedHealth(model.modelId, model.providerId)
+                val body_ = r.body ?: return@withContext failedHealth(model.modelId, model.providerId, "空响应体")
 
                 if (isSSE) {
                     // ===== SSE 流式解析 =====
@@ -217,7 +227,14 @@ object GatewayScheduler {
                     val fullBody = body_.string()
                     val jsonObj = try { JSONObject(fullBody) } catch (_: Exception) { null }
                     val msg = jsonObj?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
-                    val content = msg?.optString("content", "") ?: ""
+                    // ★ v1.276 推理型模型（R1 类）content 为空、正文在 reasoning 里 → 回退
+                    var content = msg?.optString("content", "") ?: ""
+                    if (content.isEmpty()) {
+                        content = msg?.optString("reasoning_content", "") ?: ""
+                    }
+                    if (content.isEmpty()) {
+                        content = msg?.optString("reasoning", "") ?: ""
+                    }
                     if (content.isNotEmpty()) {
                         tFirst = System.currentTimeMillis()
                         tEnd = tFirst!!
@@ -253,14 +270,41 @@ object GatewayScheduler {
         }
     }
 
-    private fun failedHealth(modelId: String, providerId: Long): ModelHealth =
-        ModelHealth(modelId, providerId, Long.MAX_VALUE, -1, 0.0, -1, 0, System.currentTimeMillis(), false)
+    private fun failedHealth(modelId: String, providerId: Long, reason: String = ""): ModelHealth =
+        ModelHealth(modelId, providerId, Long.MAX_VALUE, -1, 0.0, -1, 0, System.currentTimeMillis(), false, failReason = reason)
+
+    /**
+     * ★ v1.276 识别上游拒绝原因，给前端显示人话提示。
+     * 典型：OpenRouter 在香港/受限地区返回 403 "This model is not available in your region"。
+     */
+    private fun classifyFailReason(code: Int, body: String): String {
+        val b = body.lowercase()
+        return when {
+            "not available in your region" in b || "geo" in b && "restrict" in b -> "地域限制"
+            code == 401 || "invalid api key" in b || "unauthorized" in b -> "鉴权失败"
+            code == 402 || "insufficient" in b || "quota" in b || "balance" in b -> "余额/配额不足"
+            code == 403 -> "无权访问(403)"
+            code == 404 -> "模型不存在(404)"
+            code == 429 -> "限流(429)"
+            code >= 500 -> "上游异常($code)"
+            else -> "请求失败($code)"
+        }
+    }
 
     private fun parseDelta(jsonStr: String): String? = try {
         val obj = JSONObject(jsonStr)
         val choices = obj.optJSONArray("choices") ?: return null
         val choice = choices.optJSONObject(0) ?: return null
-        choice.optJSONObject("delta")?.optString("content", null)
+        val delta = choice.optJSONObject("delta")
+        // ★ v1.276 推理型模型流式只吐 reasoning / reasoning_content，无 content → 回退
+        var text = delta?.optString("content", null)
+        if (text.isNullOrEmpty()) text = delta?.optString("reasoning_content", null)
+        if (text.isNullOrEmpty()) text = delta?.optString("reasoning", null)
+        if (text.isNullOrEmpty()) {
+            // 少数上游 reasoning 放在顶层字段（非 delta）
+            text = choice.optString("reasoning_content", null)
+        }
+        text
     } catch (_: Exception) { null }
 
     private fun estimateTokens(text: String): Int {

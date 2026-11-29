@@ -174,7 +174,9 @@ api('/api/status').then(function(r){
     if(!h) return '<span class="badge gray" title="从未测速">待测速</span>';
     if(h.coolingDown) return '<span class="badge amber" title="失败后冷却中，暂不参与故障转移">⏳ 冷却中</span>';
     if(h.isHealthy) return '<span class="badge green" title="最近测速通过（'+(h.channelCount||1)+' 通道）">✅ 可用</span>';
-    return '<span class="badge red" title="最近测速失败（见测速排行可重测）">❌ 失败</span>';
+    // ★ v1.276 失败时显示具体原因（地域限制/鉴权失败/超时…），不再是笼统"失败"
+    var fr = h.failReason || '';
+    return '<span class="badge red" title="' + esc(fr || '最近测速失败（见测速排行可重测）') + '">❌ ' + (fr ? esc(fr) : '失败') + '</span>';
   }
   var pool = st.forcedPool || [];
   var active = st.forcedActive || st.activeModel || ''; // 当前强制活跃

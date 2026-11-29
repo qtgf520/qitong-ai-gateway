@@ -195,12 +195,14 @@ window.testOneModel = function(providerId, modelId, key){
     if(h.isHealthy){
      var tps = h.tps>0 ? h.tps.toFixed(1)+'t/s ' : '';
      health.innerHTML = '<span class="badge green" title="TTFT '+(h.ttftMs||0)+'ms / 总 '+(h.totalMs||0)+'ms">正常 '+tps+(h.totalMs||0)+'ms</span>';
-    } else {
-     health.innerHTML = '<span class="badge red">失败</span>';
+     } else {
+      // ★ v1.276 显示具体失败原因（地域限制/鉴权失败/限流等），不再是笼统"失败"
+      var fr = h.failReason || '不可用';
+      health.innerHTML = '<span class="badge red" title="'+esc(h.msg||fr)+'">'+esc(fr)+'</span>';
+     }
     }
-   }
-  });
-};
+   });
+ };
 // ★ v1.231 模型页轮询已移除（批量测速统一到「测速排行」页，模型页仅保留每行健康展示）
 // ★ v1.166 模型多选批量操作（下拉式：选操作→执行）
 function mdSelAll(checked){
@@ -435,7 +437,7 @@ function loadSpeedModels(){
       var stateCell;
       if(!last) stateCell = '<span class="badge gray">未测速</span>';
       else if(usable) stateCell = '<span class="badge green">✅ 可用·'+cc+'通道</span>';
-      else stateCell = '<span class="badge red">❌ 测速失败</span>';
+      else stateCell = '<span class="badge red" title="'+esc(m.lastFailReason||'全通道不可用')+'">❌ '+(m.lastFailReason?esc(m.lastFailReason):'测速失败')+'</span>';
       return '<tr id="stRow-'+esc(key)+'" data-key="'+esc(key)+'"><td>'+esc(m.displayName||m.modelId)+'</td><td>'+esc(m.modelId)+'</td><td><span class="badge blue">'+esc(m.providerName||('P'+m.providerId))+'</span></td><td>'+enBtn+'</td><td style="white-space:nowrap">'+modText+modImg+modAudio+modVideo+' '+modSummary+'</td><td>'+stateCell+'</td><td class="st-ttft">'+(last&&m.lastHealthy&&m.lastTtftMs>0?m.lastTtftMs+'ms':'—')+'</td><td class="st-tps">'+(last&&m.lastHealthy&&m.lastTps>0?m.lastTps.toFixed(2)+' tok/s':'—')+'</td><td class="st-total">'+(last&&m.lastHealthy&&m.lastTotalMs>0?m.lastTotalMs+'ms':'—')+'</td></tr>';
     }).join('');
     $('stCard').innerHTML = '<div class="table-wrap"><table><thead><tr><th>显示名</th><th>模型ID</th><th>服务商</th><th>启停</th><th>模态通道</th><th>可用状态</th><th>TTFT</th><th>TPS</th><th>总耗时</th></tr></thead><tbody>' +
@@ -520,7 +522,15 @@ function renderSpeedResults(s){
     var cells = row.querySelectorAll('td');
     var ok = d.isHealthy;
     // ★ v1.262 表结构已加「启停/模态」两列：索引后移 → 5=上次测速 6=TTFT 7=TPS 8=总耗时
-    var st = cells[5]; if(st){ st.innerHTML = ok ? '<span class="badge green">完成</span>' : '<span class="badge red">失败</span>'; }
+    // ★ v1.276 失败时带上具体原因（地域限制/鉴权失败/限流…），hover 显示完整 msg
+    var st = cells[5];
+    if(st){
+      if(ok){ st.innerHTML = '<span class="badge green">完成</span>'; }
+      else {
+        var fr = d.failReason || '';
+        st.innerHTML = '<span class="badge red" title="'+esc(d.msg||'')+'">'+(fr?'失败·'+esc(fr):'失败')+'</span>';
+      }
+    }
     if(cells[6]) cells[6].textContent = ok && d.ttftMs > 0 ? d.ttftMs + 'ms' : '—';
     if(cells[7]) cells[7].textContent = ok && d.tps > 0 ? d.tps.toFixed(2) + ' tok/s' : '—';
     if(cells[8]) cells[8].textContent = ok && d.totalMs > 0 ? d.totalMs + 'ms' : '—';

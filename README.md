@@ -224,6 +224,14 @@ Copyright 2026 綦桐 (qtgf520)
 ---
 
 ## 📝 更新日志（CHANGELOG）
+### v1.276
+**测速失败可见原因 + 推理模型不再误判（修「测速排行依然不能用」）**：
+- **根因①（推理型模型误判）**：sensenova 等 R1 类推理模型上游返回体只有 `reasoning`（思考内容）而无 `content`（最终答案），旧逻辑只取 `content` → 空字符串 → ttft=-1 判死。v1.276 `measureModel` 非SSE分支与 `parseDelta` 流式分支均加入回退：`content` 空时依次尝试 `reasoning_content` → `reasoning`（含顶层字段）。sensenova 由「失败/ttft=-1」变为「可用/2030ms」。
+- **根因②（失败原因黑盒）**：新增 `ModelHealth.failReason` 字段 + `classifyFailReason()` 归类：地域限制 / 鉴权失败 / 余额配额不足 / 无权访问(403) / 模型不存在(404) / 限流(429) / 上游异常(5xx) / 请求失败(code)。测速失败不再笼统「失败」，而是显示具体人话原因。
+- **前端三处展示**：首页排行榜 `statusBadge`、测速页表格状态列、单模型/批量结果渲染，失败徽章统一显示 `❌ + 具体原因`，hover 显示完整原因；`speedTestModels` 新增 `lastFailReason`，刷新页面后仍可见。
+- **数据完整性**：`/api/status` 的 `healthCache` 补齐 `channelCount`/`channelMask`/`failReason` 三字段（原首页排行榜拿不到通道图标与失败原因）；`healthCacheSnapshot` 补 `failReason`；`batchSpeedTest` 结果补 `failReason`。
+- **实测**：香港服务器 provider 23 (OpenRouter) 7 个 `:free` 免费模型全部测速通过（296~1405ms），付费模型地域限制已明确标注而非误判失败。
+
 ### v1.275
 - **修复**：测速状态历史回落不完整。v1.274 只把 `channelMask` 从 `speed_history` 回落，`lastHealthy/tTFT/TPS/总耗时/检测时间/通道数` 在缓存为空时仍返回默认值，导致「有通道图标却显示未测速」的自相矛盾。v1.275 将 `/api/speedtest/models` 全部字段在缓存缺失时统一从最近一条历史记录回落。
 - **优化（根治）**：启动时用 `speed_history` 预热 `healthCache`（`GatewayScheduler.warmupFromHistory`），零网络请求、零 token 消耗，进程重启后**立刻**可见历史通道图标与可用状态，彻底消除原来 30 秒自动测速前的「测速排行/首页空白窗口」。日志可查 `[Gateway] history warmup healthCache: N`。
