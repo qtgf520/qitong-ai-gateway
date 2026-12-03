@@ -361,6 +361,72 @@ echo "terminal-ok"
 
 ---
 
-> **文档版本:** v3 — 通用版（第9节：终端失联紧急处理 + 第4节：vivo安装确认框自动点击 + 第6节：双轨包名机制）
+## 10. 綦桐AI网关 APP 开发错误字典（每次踩坑即登记，症状→根因→解法）
+
+> **用途：** 开发中每遇到一个新错误，修复后立即在此追加一条；下次开发前先扫本字典，避免重复踩坑。
+> **登记格式：** 出现版本 | 症状 | 根因 | 解法/预防
+
+### 10.1 界面 / UI 类
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| v3.18.28→29 | 测试版打开「还是老样子」，用户以为没更新 | 只迁移了功能内核（coagent/AgentGuard），主界面视觉层（液态玻璃导航/HyperOS 设置）没迁 | 迁移朋友源码必须 **代码+界面一起迁**；发布前逐屏核对与朋友版差异（MainScreen diff 659 行） |
+| v3.18.30 | 设置页底部导航显示英文「Settings」 | `tr("nav_settings")` 翻译表缺 key，找不到回退显示英文 key | 新界面引用的所有 `tr()` key 必须注册到 TranslationManager（补 nav_settings/clear_brain） |
+| v3.18.32 | 添加服务商等按钮「跑最底部」被玻璃导航盖住 | 底部导航悬浮层覆盖内容区 | FAB 加 `navigationBarsPadding + bottom 76dp`；列表底部留白；全面核对各页底部 padding |
+| v3.18.33 | 服务商列表不能滑动 | ProviderCard 整卡 `combinedClickable(onClick={})` 抢占触摸、吞掉 LazyColumn 滚动手势 | 不要给列表整卡挂无意义手势监听；排序改卡片右侧 ▲▼ 点击式 |
+| v3.18.34 | 服务商/模型列表拉不到底 | 玻璃导航盖住最后一项 | 列表底部留白 96dp；KeyManagement 104dp |
+| v3.18.34 | 聊天输入框不跟随键盘 | 缺 imePadding | 输入区加 `Modifier.imePadding()` |
+| v3.18.34 | 后台权限文案显示字面 `\n` | 源码里写死双反斜杠 `\\n` 没转义 | 全工程检索 `\\n` 双反斜杠修正 |
+| v3.18.36 | Toast 被底部玻璃导航挡住 | Toast 默认 Gravity.BOTTOM 被悬浮层盖住 | Toast 置顶：`Gravity.TOP + y=400dp` |
+
+### 10.2 功能被覆盖丢失（朋友源码全量迁移特有）
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| v3.18.31 | 预测式自动切换没了 | 朋友源码全量拉过来时覆盖自研代码 | 迁移后必须逐项核对自研功能符号（prewarmConnection/Shizuku 心跳/绿灯/手势），**与备份版 grep 对比找回** |
+| v3.18.34 | Shizuku 永久挂载消失 | GatewayApplication.onCreate 被朋友版覆盖 | 融合回 Shizuku 初始化 + 本地模型保活心跳（30 秒轮询自愈） |
+| v3.18.35 | 通知栏绿灯🟢/流量↑↓丢失 | FGS updateNotification 被朋友版改成 ASCII `[·]` | 恢复 🟢/⚪ 状态灯、↑↓ 箭头、📊当前会话/📈总统计 |
+
+### 10.3 崩溃 / 兼容性
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| v3.18.36 (安卓15/vivo) | ForegroundServiceDidNotStartInTimeException 崩溃 | onCreate 里 startForeground 抛异常被 catch 后仍把 `notificationInitialized=true`，后续只 notify() 不再调 startForeground → 5 秒超时 | **仅成功才置 true**；`start()` 用 ServiceCompat/ContextCompat；Android 12+ 后台启动限制兜底 |
+| v3.18.36 | Android 6/7 打开崩溃 | createNotificationChannel 在 API<26 无此 API | 加 `if (SDK_INT < 26) return` 保护 |
+| v3.18.37 | 安卓 7~最新部分机型闪退 | compileOptions Java17 但没开 Core Library Desugaring → java.time/stream 在 API 24/25 `NoSuchMethodError` | 开 `isCoreLibraryDesugaringEnabled=true` + `desugar_jdk_libs`；Android 首次构建注意 |
+| v3.18.38 | 网关用着用着掉线/没网，进程被杀重启（11-27/11-28 各一次） | `cleanupExpiredSessions` 遍历 `sessionLastActive`（LinkedHashMap fail-fast）时，Ktor 请求线程在 `updateSessionActivity` 并发写入 → `ConcurrentModificationException`，清理协程未捕获 → DefaultDispatcher 线程 FATAL | 会话容器全换 `ConcurrentHashMap`；遍历前先快照（`entries.map`）；value 为可变 list 的用 `computeIfAbsent` + `synchronized(list)`；整段 `runCatching` 兜底。**规则：任何跨协程/跨线程共享的集合禁用裸 `mutableMapOf/mutableSetOf`** |
+
+### 10.4 后台逻辑
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| v3.18.37 | 后台测速「只有打开 APP 才跑」 | 测速循环挂在 `ViewModel.viewModelScope`（生命周期绑定 UI） | 后台循环挂**常驻前台服务**的独立作用域（PipelineSpeedRunner）；ViewModel 只做委托 |
+
+### 10.5 版本 / 发布 / Git
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| 多版 | GitHub/GitCode README 停在旧版本 | 发版只更新 CHANGELOG，README 头部版本号+历史表遗漏 | 每次发布闭环必须同步：README 最新版本号 + 历史表 + CHANGELOG + DEV_GUIDE |
+| v3.18.32 | Release 上传 URL 用了 `REPLACE_ID` 占位符 | 脚本变量没替换成真实 release id | 上传前确认 URL 是真实 id（grep 校验） |
+| 2026-11-16 | GitCode API 全挂（401/404/APIG.0101） | 用错 API Host（api.gitcode.com） | 正确 Host：`api.atomgit.com/api/v5/`；鉴权用 Authorization Bearer/PRIVATE-TOKEN |
+| 2026-11-16 | GitCode Release 顺序乱（最新版沉底） | GitCode 网页按 created_at 降序，批量创建顺序与版本号无关 | 按版本**从旧到新**创建（v3.0.0 先建 → 最新最后建） |
+| v3.18.37 | GitCode push 403 / 建 Release 400「image repository」 | 仓库被配置成 GitHub 拉取镜像（只读） | 项目推 GitHub 即可，GitCode 镜像周期自动同步；无 API 可解除，勿反复尝试 |
+| v3.18.37 | GitHub push 一直 Terminated（直连被限） | github.com git 端点被限，但 api.github.com 正常 | 香港服务器中转：git bundle → scp → 服务器 push（严禁 set -x 回显 token） |
+| v3.18.38 | 编译成功但 APK 签名是 `CN=Android Debug`，与历史包不同 → 覆盖安装失败/数据丢失 | 编译时未 export `QITONG_STORE_PASSWORD/QITONG_KEY_ALIAS/QITONG_KEY_PASSWORD`，`signingConfigs` 里 `releaseStorePassword.isPresent` 为 false → 走默认 debug 签名 | **每次编译前必须先 export 三个签名环境变量**（DEV_GUIDE 第3节铁律15）；出包后 `apksigner verify --print-certs` 校验证书 DN 必须是 `C=CN` 且 SHA-256 = `C3:F6:...:E4:3F`（qitong） |
+
+### 10.6 安全事故
+
+| 版本 | 症状 | 根因 | 解法 / 预防 |
+|---|---|---|---|
+| v1.174(Docker) | push 日志明文打印 GitHub Token | `set -x/set -v` 回显了含 token 的命令 | 服务器中转 push 严禁 set -x/set -v；输出/文档不贴完整 remote URL（截掉 token） |
+
+### ⚠️ 登记提醒
+- **开发前**：扫一遍本节，确认改动不触碰已知坑。
+- **出错后**：修复完毕立即补一条（含版本号），不让错误重复发生。
+- 环境类经验（Haven/proot、sdcard 慢文件系统等）另记在记忆库，不属于本节。
+
+---
+
+> **文档版本:** v3 — 通用版（第9节：终端失联紧急处理 + 第4节：vivo安装确认框自动点击 + 第6节：双轨包名机制 + 第10节：APP开发错误字典）
 > **适用于:** 任何 Android 应用的 AI 辅助开发
 > **通用化说明:** 本指南去除了特定项目引用，所有项目名/路径/包名/证书名均为占位符，使用时替换为实际值即可

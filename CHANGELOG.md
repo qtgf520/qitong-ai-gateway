@@ -1,7 +1,42 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-11-18
+> 最后更新：2026-12-03
+---
+## 🔄 v3.18.38（正式发布）
+
+### 🔴 进程崩溃修复：ConcurrentModificationException（用户反馈「APP 好像有 bug」根因）
+- **现象**：网关用着用着突然掉线/没网，进程被系统重启
+- **实锤证据**：logcat 抓到 `11-27 19:36`（PID 25666）、`11-28 14:02`（PID 18738）两次
+  `FATAL EXCEPTION: DefaultDispatcher-worker / java.util.ConcurrentModificationException`
+  → `GatewayService.kt cleanupExpiredSessions`
+- **根因**：会话缓存用 `mutableMapOf`（LinkedHashMap，fail-fast 迭代器）
+  - 清理协程每 10 秒遍历 `sessionLastActive`，同时 Ktor 请求线程在 `updateSessionActivity` 里写入
+  - 遍历中集合被改动 → 抛 CME → 协程未捕获 → 进程 FATAL
+- **修复（架构级，非打补丁）**：
+  - `sessionLastActive` / `sessionModelCache` / `sessionLatencyHistory` 全部换成 `ConcurrentHashMap`
+  - `cleanupExpiredSessions` 改为 **快照遍历**（先 `entries.map` 复制，再遍历），彻底规避并发异常
+  - `recordSessionLatency` 用 `computeIfAbsent` 原子建 list + `synchronized(list)` 保护 add/removeAt（value 本身仍可变）
+  - `getAdaptiveTimeout` 读 list 前先 `synchronized(list) { toList() }` 快照，避免遍历时被改
+  - `cleanupExpiredSessions` 整体 `runCatching` 兜底：即使将来再出现意外，也只记 debug log，绝不崩进程
+
+### 🔧 同类并发隐患加固（GatewayScheduler）
+- `recentlyUsedModelKeys`（mutableSetOf）的 `add` 与 `isEmpty()/in` 判定全部加 `synchronized`，读时先取 `toSet()` 快照
+- `preheatTime` 补 `@Volatile`（原 `preheatedModels` 有、它没有，存在读到新列表配旧时间戳的可见性问题）
+
+### 🟠 /health 版本号错乱修复
+- **现象**：`GET /health` 返回 `version: 3.7.4`，实际 APP 版本 3.18.38，外部客户端据此判断版本会误判
+- **根因**：`GatewayService.kt` 中硬编码字符串，从未随版本升级
+- **修复**：新增 `appVersionName`（懒加载读 PackageManager 的 versionName，失败降级 "unknown" 不抛异常），`/health` 改为输出真实版本
+
+### ✅ 双轨版本
+- 正式版：`3.18.38`（包名 com.qtwl.gateway）
+- 测试版：`3.18.38-24`（包名 com.qtwl.gateway.cs）
+- versionCode=227，qitong.jks 签名
+### ✅ 验证
+- 双轨编译 BUILD SUCCESSFUL（assembleFormalDebug + assembleCsDebug）
+- APK badging 校验：versionCode=227 / versionName 正确
+
 ---
 ## 🔄 v3.18.37（正式发布）
 

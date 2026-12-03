@@ -61,6 +61,8 @@ object GatewayScheduler {
 
     @Volatile
     private var preheatedModels: List<AiModel>? = null
+
+    @Volatile
     private var preheatTime: Long = 0
     private const val PREHEAT_TTL = 30_000L
 
@@ -193,7 +195,10 @@ object GatewayScheduler {
         recordModelResult(modelId, 0L, success)
 
     fun recordModelUsage(modelId: String, providerId: Long = 0L) {
-        recentlyUsedModelKeys.add(ModelRouteKey.encode(providerId, modelId))
+        // ★ v3.18.38：mutableSetOf 非线程安全，Ktor 请求线程写 + 测速协程读，必须加锁
+        synchronized(recentlyUsedModelKeys) {
+            recentlyUsedModelKeys.add(ModelRouteKey.encode(providerId, modelId))
+        }
     }
 
     fun getSortedModels(models: List<AiModel>, preferredModelKey: String?): List<AiModel> {
@@ -252,10 +257,11 @@ object GatewayScheduler {
         if (models.isEmpty()) return
         cacheTime = now
 
-        val targetModels = if (recentlyUsedModelKeys.isEmpty()) {
+        val targetModels = if (synchronized(recentlyUsedModelKeys) { recentlyUsedModelKeys.isEmpty() }) {
             models
         } else {
-            models.filter { it.routeKey in recentlyUsedModelKeys }
+            val snapshot = synchronized(recentlyUsedModelKeys) { recentlyUsedModelKeys.toSet() }
+            models.filter { it.routeKey in snapshot }
         }
         if (targetModels.isEmpty()) return
 

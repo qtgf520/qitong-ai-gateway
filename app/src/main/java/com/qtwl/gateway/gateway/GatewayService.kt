@@ -74,6 +74,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import com.qtwl.gateway.GatewayApplication
 import com.qtwl.gateway.data.db.AutoBackupWorker
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 本地 AI 网关服务（Ktor Server）
@@ -230,7 +231,8 @@ class GatewayService(private val database: AppDatabase) {
                     val healthJson = buildJsonObject {
                         put("status", JsonPrimitive("ok"))
                         put("service", JsonPrimitive("qitong-ai-gateway"))
-                        put("version", JsonPrimitive("3.7.4"))
+                        // ★ v3.18.38 修复：原为硬编码 "3.7.4"，与真实 APP 版本严重不符，外部客户端读 /health 会误判
+                        put("version", JsonPrimitive(appVersionName))
                         put("running", JsonPrimitive(running))
                         put("port", JsonPrimitive(port))
                         put("failover", JsonPrimitive(failover))
@@ -1102,6 +1104,22 @@ class GatewayService(private val database: AppDatabase) {
 
 // ★ API密钥验证 + 访问日志（顶层，供proxyRequest使用）
 private val startTime = System.currentTimeMillis()
+
+/**
+ * ★ v3.18.38 新增：真实 APP 版本号（versionName）。
+ * 原因：/health 之前硬编码 "3.7.4"，与 APP 实际版本严重不符，外部客户端据此判断版本会误判。
+ * 实现：懒加载读 PackageManager，读取失败（极少数异常场景）降级为 "unknown"，绝不抛异常。
+ */
+private val appVersionName: String by lazy {
+    try {
+        val ctx = GatewayApplication.getInstance()
+        @Suppress("DEPRECATION")
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "unknown"
+    } catch (_: Throwable) {
+        "unknown"
+    }
+}
+
 private val accessLog = mutableListOf<Map<String, Any>>()
 private const val logMaxSize = 1000
 
@@ -1305,8 +1323,8 @@ private val ApplicationCall.apiKeyEntry: ApiKeyEntry? get() = attributes.getOrNu
 /**  获取API密钥标签（用于用量统计） */
 private val ApplicationCall.apiKeyLabel: String get() = apiKeyEntry?.label ?: ""
 
-/**  会话记忆：源IP  最后成功使用的模型ID */
-private val sessionModelCache = mutableMapOf<String, String>()
+/**  会话记忆：源IP  最后成功使用的模型ID（并发安全：Ktor 多线程 + 清理协程同时访问） */
+private val sessionModelCache = ConcurrentHashMap<String, String>()
 
 /**  记录会话成功使用的模型 */
 private fun recordSessionModel(call: ApplicationCall, modelId: String) {
@@ -1332,11 +1350,11 @@ private fun getSessionKey(call: ApplicationCall): String {
 // ★★ 会话延迟断开（闲置超时+自适应）★★
 // ═══════════════════════════════════════════
 
-/** 会话最后活跃时间戳 */
-private val sessionLastActive = mutableMapOf<String, Long>()
+/** 会话最后活跃时间戳（并发安全：Ktor 请求线程写 + 清理协程遍历） */
+private val sessionLastActive = ConcurrentHashMap<String, Long>()
 
-/** 会话历史延迟（毫秒），用于自适应计算超时 */
-private val sessionLatencyHistory = mutableMapOf<String, MutableList<Long>>()
+/** 会话历史延迟（毫秒），用于自适应计算超时（并发安全：value 为可变 List，读写须 synchronized(list)） */
+private val sessionLatencyHistory = ConcurrentHashMap<String, MutableList<Long>>()
 
 /** 默认闲置超时基数（秒） */
 private const val SESSION_IDLE_BASE_SECONDS = 30
@@ -1354,40 +1372,56 @@ private fun updateSessionActivity(sessionKey: String) {
 
 /** 记录会话延迟，用于自适应调节超时 */
 private fun recordSessionLatency(sessionKey: String, latencyMs: Long) {
-    val history = sessionLatencyHistory.getOrPut(sessionKey) { mutableListOf() }
-    history.add(latencyMs)
-    // 只保留最近5次
-    if (history.size > 5) history.removeAt(0)
+    // ★ 修复：value 是可变 list，必须对 list 本身加锁，否则并发 add/removeAt 会 CME/越界
+    //   getOrPut 在 ConcurrentHashMap 上可能并发各造一个 list 导致丢一次采样，用 computeIfAbsent 原子化
+    val history = sessionLatencyHistory.computeIfAbsent(sessionKey) { mutableListOf() }
+    synchronized(history) {
+        history.add(latencyMs)
+        // 只保留最近5次
+        if (history.size > 5) history.removeAt(0)
+    }
 }
 
 /** 根据历史延迟计算自适应超时（秒） */
 private fun getAdaptiveTimeout(sessionKey: String): Int {
     val history = sessionLatencyHistory[sessionKey]
     if (history.isNullOrEmpty()) return SESSION_IDLE_BASE_SECONDS
-    // 取平均延迟
-    val avgLatency = history.average().toLong()
+    // 取平均延迟（复制一份快照再算，避免遍历时被其他线程改动）
+    val snapshot = synchronized(history) { history.toList() }
+    if (snapshot.isEmpty()) return SESSION_IDLE_BASE_SECONDS
+    val avgLatency = snapshot.average().toLong()
     // 超时 = 基数 + 平均延迟*2（转换为秒），确保延迟高的会话有更长超时
     val adaptive = SESSION_IDLE_BASE_SECONDS + (avgLatency * 2 / 1000).toInt()
     return adaptive.coerceIn(SESSION_IDLE_MIN_SECONDS, SESSION_IDLE_MAX_SECONDS)
 }
 
-/** 清理过期会话缓存（由协程定期调用） */
+/** 清理过期会话缓存（由协程定期调用）
+ *  ★ v3.18.38 修复：原实现对 LinkedHashMap 遍历 + remove 无同步，被 Ktor 请求线程并发写入时
+ *  抛 ConcurrentModificationException，未捕获导致网关进程 FATAL 崩溃（11-27/11-28 各一次）。
+ *  现改为 ConcurrentHashMap + 快照遍历 + runCatching 兜底，单次清理失败绝不影响进程存活。 */
 private fun cleanupExpiredSessions() {
-    val now = System.currentTimeMillis()
-    val expiredKeys = mutableListOf<String>()
-    sessionLastActive.forEach { (key, lastActive) ->
-        val timeoutMs = getAdaptiveTimeout(key) * 1000L
-        if (now - lastActive > timeoutMs) {
-            expiredKeys.add(key)
+    runCatching {
+        val now = System.currentTimeMillis()
+        val expiredKeys = mutableListOf<String>()
+        // 快照遍历：ConcurrentHashMap 迭代本身弱一致，但先 toList 可完全规避并发异常
+        val snapshot = sessionLastActive.entries.map { it.key to it.value }
+        snapshot.forEach { (key, lastActive) ->
+            val timeoutMs = getAdaptiveTimeout(key) * 1000L
+            if (now - lastActive > timeoutMs) {
+                expiredKeys.add(key)
+            }
         }
-    }
-    expiredKeys.forEach { key ->
-        sessionModelCache.remove(key)
-        sessionLastActive.remove(key)
-        sessionLatencyHistory.remove(key)
-    }
-    if (expiredKeys.isNotEmpty()) {
-        GatewayForegroundService.addDebugLog(" 清理 ${expiredKeys.size} 个过期会话")
+        expiredKeys.forEach { key ->
+            sessionModelCache.remove(key)
+            sessionLastActive.remove(key)
+            sessionLatencyHistory.remove(key)
+        }
+        if (expiredKeys.isNotEmpty()) {
+            GatewayForegroundService.addDebugLog(" 清理 ${expiredKeys.size} 个过期会话")
+        }
+    }.onFailure { e ->
+        // 兜底：清理动作本身异常不得让进程崩溃
+        GatewayForegroundService.addDebugLog(" 会话清理异常（已忽略）: ${e.javaClass.simpleName}")
     }
 }
 
