@@ -35,3 +35,13 @@ app/build/
 
 # 内网 Gitea 推送脚本（含内网地址与本地密钥路径，禁止进公开仓库）
 push_to_gitea.sh
+
+# ═══ 线上零产物铁律（本地 Gitea/工作区不受限）═══
+# 构建产物目录
+/app/build/
+/oss_package/
+# 预编译二进制工具
+tools/aapt2/
+# 旧备份文件（含明文密码，勿入库）
+*.backup_2026*
+backup_2026*
