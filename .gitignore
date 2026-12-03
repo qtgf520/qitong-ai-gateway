@@ -32,3 +32,6 @@ ksp_*.xml
 room_*.xml
 setup_android_env.sh
 app/build/
+
+# 内网 Gitea 推送脚本（含内网地址与本地密钥路径，禁止进公开仓库）
+push_to_gitea.sh
