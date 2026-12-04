@@ -13,8 +13,8 @@ android {
         applicationId = "com.qtwl.gateway"
         minSdk = 24
         targetSdk = 36
-versionCode = 227
-        versionName = "3.18.38"
+    versionCode = 228
+        versionName = "3.18.39"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 只保留 arm64：llama.cpp 等 .so 需要
         ndk {
@@ -31,12 +31,12 @@ versionCode = 227
         create("formal") {
             dimension = "track"
             applicationId = "com.qtwl.gateway"
-            versionName = "3.18.38"
+            versionName = "3.18.39"
         }
         create("cs") {
             dimension = "track"
             applicationId = "com.qtwl.gateway.cs"
-            versionName = "3.18.38-24"
+            versionName = "3.18.39-25"
         }
     }
 
@@ -44,6 +44,20 @@ versionCode = 227
         checkReleaseBuilds = false
         abortOnError = false
     }
+
+    // ★★★ AGP 9.0.0 aarch64 资源优化器空输出补丁 ★★★
+    //
+    //  症状：assembleFormalRelease 报 BUILD SUCCESSFUL，但产出的 APK 里
+    //        没有 AndroidManifest.xml、没有 resources.arsc、没有 res/，
+    //        整个包只有 classes*.dex + lib/*.so（48.9MB，比正常包小 12MB），
+    //        装到设备上直接是「解析包错误」。
+    //
+    //  根因：AGP 9 新增的 optimizeXxxResources 任务（依赖 aapt2 optimize）
+    //        在 linux-aarch64 上跑完只写了 output-metadata.json，
+    //        metadata 里声明的 resources-formal-release-optimize.ap_ 根本不存在。
+    //        package 阶段读到空目录 → 资源全丢，且不报错。
+    //
+    //  修法见 app/build.gradle.kts 末尾的 afterEvaluate 块（禁用该任务）。
 
     val releaseKeystore = file("qitong.jks")
     val releaseStorePassword = providers.gradleProperty("QITONG_STORE_PASSWORD")
@@ -111,6 +125,18 @@ if (isLinuxArm64Host) {
         }
     }
 }
+
+// ★★★ AGP 9.0.0 在 linux-aarch64 上的资源优化空输出 —— 已在 gradle.properties 修复 ★★★
+//
+//  症状：optimizeXxxResources（aapt2 optimize）在这台机器上跑完只写
+//        output-metadata.json，声明的 resources-*-optimize.ap_ 不产出，
+//        package 阶段于是静默丢掉 AndroidManifest.xml / resources.arsc / res/，
+//        打出的 APK 只有 dex + so（48.9MB），装不上（解析包错误）。
+//
+//  修法：gradle.properties 里加
+//        android.enableResourceOptimizations=false
+//        直接跳过这条 optimize 链路，processResources 的产物原样进 package。
+//        （已实测：修复后 APK 从 142 项 → 500 项，manifest/arsc 齐全）
 
 dependencies {
     // Core

@@ -708,8 +708,26 @@ fun LiquidGlassBottomNav(
                             }
                             previewIndex = -1
                             // ★ 跳转判定：拖动过、长按过、或者只是轻点，都要切页
-                            val target = floor(dragIndex + 0.5f).toInt()
-                                .coerceIn(0, tabCount - 1)
+                            // ★★★ 修复「点服务商却跳到模型」★★★
+                            //
+                            //  旧写法 floor(dragIndex + 0.5) 是「四舍五入到最近格」。
+                            //  但 downIdx / dragIndex 是「连续的格子坐标」：
+                            //  第 i 格占据区间 [i, i+1)，它的右半边是 [i+0.5, i+1)。
+                            //  四舍五入在 i+0.5 这个中点就跳到了 i+1 —— 也就是说
+                            //  每个格子的右半边都被判给了下一格。
+                            //  表现就是：点「服务商」偏右一点 → 落到「模型」；
+                            //  点「首页」偏右 → 落到「服务商」。这就是用户说的「触碰错误」。
+                            //
+                            //  正确判定：
+                            //    · 轻点（没拖动）：手指落在哪一格就是哪一格 → floor(坐标)
+                            //      （格子 i 的区间是 [i, i+1)，取整即所属格，天然正确）
+                            //    · 拖动：胶囊跟手，用「最近格」吸附手感更顺 → 保留四舍五入
+                            val target = if (!dragged) {
+                                // downIdx 已在 [0, tabCount-1] 内，直接取所属格
+                                downIdx.toInt().coerceIn(0, tabCount - 1)
+                            } else {
+                                floor(dragIndex + 0.5f).toInt().coerceIn(0, tabCount - 1)
+                            }
 
                             // ★★★ 修复「切走后回不了首页」★★★
                             //

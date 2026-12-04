@@ -378,6 +378,10 @@ echo "terminal-ok"
 | v3.18.34 | 聊天输入框不跟随键盘 | 缺 imePadding | 输入区加 `Modifier.imePadding()` |
 | v3.18.34 | 后台权限文案显示字面 `\n` | 源码里写死双反斜杠 `\\n` 没转义 | 全工程检索 `\\n` 双反斜杠修正 |
 | v3.18.36 | Toast 被底部玻璃导航挡住 | Toast 默认 Gravity.BOTTOM 被悬浮层盖住 | Toast 置顶：`Gravity.TOP + y=400dp` |
+| v3.18.39 | **大量 emoji 图标消失**（服务商启用灯、数据管理各分组标题、排行榜状态、统计卡片、空状态插图等全变空白） | v3.18.20→v3.18.30 之间做「去 emoji 统一图标」时，把 `Text("🔴")` 之类直接替换成 `Text("")` 空串，而不是替换成 `Icon(AppIcons.get(...))`。全项目遗留 16 处 `Text("")` + 约 130 处 emoji 被抹掉 | ① 全工程搜 `Text("")` / `text = ""`，`grep -c` 应恒为 0；② 恢复时用 Git 老 tag 做「去 emoji 后归一化比对」，只补 emoji、不改任何文案（本次从 v3.18.20 精确找回 131 处）；③ 以后去 emoji 必须同时换成矢量 Icon，不允许留空串 |
+| v3.18.39 | **点底部导航「服务商」跳到「模型」**（触碰错位） | `LiquidGlassBottomNav` 落点判定用 `floor(idx + 0.5f)` 四舍五入。第 i 格占据 `[i, i+1)`，右半边 `[i+0.5, i+1)` 被四舍五入判给 i+1 → 每个格子右半区都跳下一格 | 轻点（未拖动）必须用 `downIdx.toInt()`（取所属格），只有拖动才用四舍五入吸附。改完点每格右边缘不再串页 |
+| v3.18.39 | **测速排行榜与模型库不同步**：首页开启/删除模型后，排行还是旧的，要重启 APP | `_pipelineStatus` 只在 ViewModel `init` 里从数据库同步一次，之后没有任何监听 | 用 Room 的 `enabledModels` Flow（数据库级响应式）在 ViewModel init 中 `collect`，`update{}` 原子合并：保留已有测速结果，只做「补新 / 删旧 / 改名」。测速归测速，结果不被清 |
+| v3.18.39 | **Release APK 装不上（解析包错误），体积 48.9MB 而非 60MB** | AGP 9.0.0 在 linux-aarch64 上 `optimizeXxxResources`（aapt2 optimize）只写 `output-metadata.json`，声明的 `resources-*-optimize.ap_` 不产出 → package 静默丢掉 `AndroidManifest.xml`/`resources.arsc`/`res/`，BUILD SUCCESSFUL 但包里只有 dex+so | `gradle.properties` 加 `android.enableResourceOptimizations=false`。校验标准：`unzip -l xx.apk \| grep -c "AndroidManifest.xml\|resources.arsc"` 必须 = 2，条数应 500 左右（非 142） |
 
 ### 10.2 功能被覆盖丢失（朋友源码全量迁移特有）
 

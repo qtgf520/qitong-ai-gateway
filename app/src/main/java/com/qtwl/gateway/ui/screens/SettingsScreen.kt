@@ -44,7 +44,7 @@ fun SettingsScreen(
     ) {
         // ========== 标题 ==========
         Text(
-            text = localizedText("设置", "Settings"),
+            text = localizedText("⚙️ 设置", "⚙️ Settings"),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
         )
@@ -74,7 +74,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = localizedText("后台权限管理", "Background permission management"),
+                    text = localizedText("🔋 后台权限管理", "🔋 Background permission management"),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                 )
@@ -94,7 +94,7 @@ fun SettingsScreen(
                         containerColor = MaterialTheme.colorScheme.secondary
                     )
                 ) {
-                    Text(localizedText("绑定后台权限", "Bind background permissions"))
+                    Text(localizedText("🔗 绑定后台权限", "🔗 Bind background permissions"))
                 }
                 // ★ 唤醒保活开关（开启 = 前台服务 + 唤醒锁 + 定时唤醒 + Shizuku 强制后台）
                 var wakeKeepAlive by remember { mutableStateOf(com.qtwl.gateway.service.GatewayForegroundService.isWakeKeepAliveEnabled()) }
@@ -162,7 +162,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = localizedText("代理加速", "Proxy acceleration"),
+                    text = localizedText("🤫 代理加速", "🤫 Proxy acceleration"),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                 )

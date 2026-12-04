@@ -1,7 +1,53 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-12-03
+> 最后更新：2026-12-04
+---
+## 🔄 v3.18.39（正式发布）
+### 🎨 图标恢复：131 处被抹掉的 emoji 全部找回
+- **现象**：服务商启用灯、数据管理各分组标题（数据管理/自启管理/备份恢复/路由规则/大脑记忆/人格设定…）、
+  模型排行榜状态、统计卡片（服务商/模型/API Key）、空状态插图等，全部变成空白
+- **根因**：v3.18.20→v3.18.30 之间做「去 emoji 统一图标」时，
+  把 `Text("🔴")` 这类直接替换成 `Text("")` 空串，而不是替换成 `Icon(AppIcons.get(...))`
+  - 全项目遗留 16 处 `Text("")`
+  - MainScreen 186→131、DataManagementScreen 281→82、StatsScreen 48→12
+- **修复**：
+  - 16 处 `Text("")` 逐一补回原 emoji（📋 🔌 🤖 ⚠️ 🔧 👁️ 🎯 🌐 …）
+  - 其余 131 处用「v3.18.20 原文 → 去 emoji 归一化 → 比对当前行」的精确匹配算法找回，
+    **只补 emoji、零文案改动**（同名多义/重复行自动跳过，避免误改）
+  - 新增质量门规：以后去 emoji 必须同时换矢量 Icon，不允许留空串
+
+### 📱 底部导航触碰错位修复（点「服务商」跳到「模型」）
+- **根因**：落点判定用 `floor(idx + 0.5f)` 四舍五入。
+  第 i 格占据 `[i, i+1)`，右半边 `[i+0.5, i+1)` 被四舍五入判给 i+1
+  → 每个格子的右半区都跳到下一格，越靠右越明显
+- **修复**：轻点（未拖动）用 `downIdx.toInt()` 取所属格；只有拖动才用四舍五入吸附
+- **效果**：点任意格子的任意位置都精准命中，不再串页
+
+### 📊 测速排行榜状态标记（与「模型」页视觉统一）
+- 排行榜每行新增状态徽标：**在线**（绿）/ **离线**（红）/ **待测**（灰）
+- 之前只有一个小图标没有文字，分不清「没测」还是「测挂了」
+
+### 🔄 排行榜 ↔ 模型库 自动联动
+- **问题**：首页开启/停用/删除模型后，测速排行还是旧数据，必须重启 APP 才更新
+- **根因**：`_pipelineStatus` 只在 ViewModel `init` 时同步一次数据库，之后无监听
+- **修复**：监听 Room `enabledModels` Flow（数据库级响应式），`update{}` 原子合并
+  - 已删除模型 → 立即从排行消失
+  - 新开启模型 → 立即以「⏳ 等待中」出现
+  - 改了别名/显示名 → 排行名称即时跟随
+  - **测速归测速**：只同步名单，绝不改动 status / latencyMs，已有测速结果不受影响
+
+### 🔴 构建链致命修复：aarch64 上打出的 APK 装不上
+- **现象**：`assembleFormalRelease` 报 BUILD SUCCESSFUL，
+  但 APK 只有 48.9MB（正常 60MB），`unzip -l` 只有 142 项、没有 `AndroidManifest.xml`、
+  没有 `resources.arsc`、没有 `res/`，装到设备直接「解析包错误」
+- **根因**：AGP 9.0.0 在 linux-aarch64 上，`optimizeXxxResources`（aapt2 optimize）跑完
+  只写 `output-metadata.json`，它声明的 `resources-*-optimize.ap_` 根本不产出。
+  package 阶段读到空目录 → 资源全丢，且**不报任何错**
+- **修复**：`gradle.properties` 加 `android.enableResourceOptimizations=false`，
+  跳过该优化链路，`processResources` 的产物原样进 package
+- **验证**：APK 从 142 项 → 500 项，`AndroidManifest.xml` + `resources.arsc` 齐全，47.7MB
+
 ---
 ## 🔄 v3.18.38（正式发布）
 

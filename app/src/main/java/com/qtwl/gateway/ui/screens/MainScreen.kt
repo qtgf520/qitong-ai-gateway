@@ -394,7 +394,7 @@ fun HomeScreen(viewModel: GatewayViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("local_addr"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(4.dp))
-                        Text("", style = MaterialTheme.typography.labelSmall)
+                        Text("📋", style = MaterialTheme.typography.labelSmall)
                     }
                     Text(localAddr, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 }
@@ -411,7 +411,7 @@ fun HomeScreen(viewModel: GatewayViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("lan_addr"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(4.dp))
-                        Text("", style = MaterialTheme.typography.labelSmall)
+                        Text("📋", style = MaterialTheme.typography.labelSmall)
                     }
                     Text(lanAddr, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 }
@@ -545,7 +545,7 @@ Text(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = localizedText("测速间隔", "Speed interval"),
+                        text = localizedText("⏱ 测速间隔", "⏱ Speed interval"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.width(80.dp)
@@ -586,7 +586,7 @@ Text(
                     val mins = pCountdown / 60
                     val secs = pCountdown % 60
                     Text(
-                        text = "${localizedText("下一轮测速", "Next speed test in")}: ${"%02d:%02d".format(mins, secs)}",
+                        text = "⏱ ${localizedText("下一轮测速", "Next speed test in")}: ${"%02d:%02d".format(mins, secs)}",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
@@ -647,7 +647,7 @@ Text(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            localizedText("当前AI助手模型", "Current AI assistant model"),
+                            localizedText("🤖 当前AI助手模型", "🤖 Current AI assistant model"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -681,7 +681,7 @@ Text(
                 // ★★ 框1：全部已启用模型排行榜（已测速的按速度排前，未测速的排后）★★
                 if (doneItems.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(localizedText("模型排行榜（点击加入/移出强制故障池）", "Model ranking (tap to add/remove from forced failover pool)"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                    Text(localizedText("📊 模型排行榜（点击加入/移出强制故障池）", "📊 Model ranking (tap to add/remove from forced failover pool)"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
                         color = Online)
                     Spacer(modifier = Modifier.height(4.dp))
 // ★ 显示强制故障池指示
@@ -694,7 +694,7 @@ Text(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${localizedText("强制故障池", "Forced failover pool")} (${forcedPoolBanner.size}): " +
+                                text = "🎯 ${localizedText("强制故障池", "Forced failover pool")} (${forcedPoolBanner.size}): " +
                                     forcedPoolBanner.joinToString(" | ") { key ->
                                         val item = doneItems.find { it.selectionKey == key }
                                         if (item != null) "P${GatewayForegroundService.getProviderDisplayId(item.providerId)}·${item.modelName}" else ModelRouteKey.modelIdOf(key)
@@ -706,7 +706,7 @@ Text(
                                 overflow = TextOverflow.Ellipsis
                             )
                             TextButton(onClick = { viewModel.clearForcedPool() }) {
-                                Text(localizedText("清空", "Clear"), style = MaterialTheme.typography.labelSmall)
+                                Text(localizedText("↩️ 清空", "↩️ Clear"), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -744,15 +744,41 @@ Text(
                                             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
                                         )
                                         if (isSelected) {
-                                            Text("", style = MaterialTheme.typography.bodySmall)
+                                            Text("🎯 ", style = MaterialTheme.typography.bodySmall)
                                         }
                                         Text(
                                             text = item.modelName,
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        // ★★ 状态标记（与「模型」页同一套视觉语言）★★
+                                        //   · 未测速 → 「待测」灰标
+                                        //   · 已测速成功 → 「在线」绿标
+                                        //   · 测速失败 → 「离线」红标
+                                        //   之前这里只有一个小图标，没有文字标签，
+                                        //   用户看着不知道这条到底是「没测」还是「测挂了」。
+                                        Spacer(Modifier.width(6.dp))
+                                        val statusLabel: Pair<String, androidx.compose.ui.graphics.Color> = when {
+                                            PipelineStatusMark.isOk(item.status) ->
+                                                localizedText("在线", "Online") to Online
+                                            PipelineStatusMark.isFail(item.status) ->
+                                                localizedText("离线", "Offline") to Error
+                                            else ->
+                                                localizedText("待测", "Pending") to MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        Surface(
+                                            color = statusLabel.second.copy(alpha = 0.15f),
+                                            shape = MaterialTheme.shapes.small
+                                        ) {
+                                            Text(
+                                                text = statusLabel.first,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusLabel.second,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
                                     }
                                     // 第二行：服务商名 · modelId
                                     Text(
@@ -773,15 +799,15 @@ Text(
                                             val tpsMatch = Regex("TPS=([\\d.]+)").find(statusText)
                                             val latencyMatch = Regex("(\\d+)ms$").find(statusText)
                                             if (ttftMatch != null) {
-                                                Text("${ttftMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text("⚡ ${ttftMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 Spacer(modifier = Modifier.width(8.dp))
                                             }
                                             if (tpsMatch != null) {
-                                                Text("${tpsMatch.groupValues[1]} tok/s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text("🚀 ${tpsMatch.groupValues[1]} tok/s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 Spacer(modifier = Modifier.width(8.dp))
                                             }
                                             if (latencyMatch != null) {
-                                                Text("${latencyMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text("⏱ ${latencyMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                             Spacer(modifier = Modifier.weight(1f))
                                             Icon(imageVector = AppIcons.get("check_circle"), contentDescription = null, tint = Online, modifier = Modifier.size(14.dp))
@@ -831,8 +857,8 @@ Text(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(localizedText("实时会话", "Live sessions"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        TextButton(onClick = { viewModel.clearLiveSessions() }) { Text(localizedText("清空", "Clear"), style = MaterialTheme.typography.labelSmall) }
+                        Text(localizedText("📡 实时会话", "📡 Live sessions"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        TextButton(onClick = { viewModel.clearLiveSessions() }) { Text(localizedText("🗑️ 清空", "🗑️ Clear"), style = MaterialTheme.typography.labelSmall) }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     val transition = rememberInfiniteTransition(label = "marquee")
@@ -864,13 +890,13 @@ Text(
                                 // ★★ 合并发送+回复内容为一整行跑马灯 ★★
                                 val marqueeText = buildString {
                                     if (session.requestPreview.isNotBlank()) {
-                                        append(localizedText("我：", "Me: ") + session.requestPreview)
+                                        append(localizedText("📤 我：", "📤 Me: ") + session.requestPreview)
                                     }
                                     if (session.requestPreview.isNotBlank() && session.responsePreview.isNotBlank()) {
                                         append(" → ")
                                     }
                                     if (session.responsePreview.isNotBlank()) {
-                                        append("AI：${session.responsePreview}")
+                                        append("📥 AI：${session.responsePreview}")
                                     }
                                 }
                                 if (marqueeText.isNotBlank()) {
@@ -895,7 +921,7 @@ Text(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Psychology, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(localizedText("思考引导", "Thinking guide"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(localizedText("🧠 思考引导", "🧠 Thinking guide"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     Switch(checked = thinkingEnabled.value, onCheckedChange = { e ->
                         thinkingEnabled.value = e
                         ThinkingConfigManager.setEnabled(e)
@@ -935,7 +961,7 @@ Text(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Group, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(localizedText("群聊模式", "Group chat mode"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(localizedText("💬 群聊模式", "💬 Group chat mode"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     Switch(checked = groupChatEnabled.value, onCheckedChange = { e ->
                         groupChatEnabled.value = e
                         GroupChatManager.setEnabled(e)
@@ -957,7 +983,7 @@ Text(
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)) {
                         Icon(Icons.Default.List, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(localizedText("从测速排行榜选择模型 (", "Select models from speed ranking (") + GroupChatManager.getParticipantModels().size + localizedText("个)", ")"))
+                        Text(localizedText("📊 从测速排行榜选择模型 (", "📊 Select models from speed ranking (") + GroupChatManager.getParticipantModels().size + localizedText("个)", ")"))
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -971,7 +997,7 @@ Text(
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary)) {
                         Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(localizedText("选择总结模型", "Select summary model"))
+                        Text(localizedText("🎯 选择总结模型", "🎯 Select summary model"))
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     OutlinedTextField(value = groupChatMaxRounds.value, onValueChange = { v ->
@@ -1004,7 +1030,7 @@ Text(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Sync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(localizedText("强制故障多转移绑定", "Forced failover multi-binding"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(localizedText("🎯 强制故障多转移绑定", "🎯 Forced failover multi-binding"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(localizedText("● 灯亮=当前使用模型，点灯可手动切换；▲▼ 调顺序（序号=切换优先级）", "● Lit=current model, tap light to switch; ▲▼ reorder (=priority)"),
@@ -1054,13 +1080,13 @@ Text(
                     TextButton(onClick = {
                         viewModel.clearForcedPool()
                     }) {
-                        Text(localizedText("清空全部", "Clear all"), style = MaterialTheme.typography.labelSmall)
+                        Text(localizedText("↩️ 清空全部", "↩️ Clear all"), style = MaterialTheme.typography.labelSmall)
                     }
                     // ★ 调度说明 + 预热按钮
-                    Text(localizedText("模型自由调度：池内模型后台自动预热探活，故障时毫秒级切换到下一个可用模型，被调用APP无感知", "Free scheduling: pool models are pre-warmed in background; on failure the gateway switches to the next available model in ms, invisible to the calling APP"),
+                    Text(localizedText("⚡ 模型自由调度：池内模型后台自动预热探活，故障时毫秒级切换到下一个可用模型，被调用APP无感知", "⚡ Free scheduling: pool models are pre-warmed in background; on failure the gateway switches to the next available model in ms, invisible to the calling APP"),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton(onClick = { viewModel.precheckForcedPoolModels() }) {
-                        Text(localizedText("立即预热池内模型", "Pre-warm pool models now"), style = MaterialTheme.typography.labelSmall)
+                        Text(localizedText("🔥 立即预热池内模型", "🔥 Pre-warm pool models now"), style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1076,7 +1102,7 @@ Text(
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
-                    text = localizedText("使用说明", "Usage guide"),
+                    text = localizedText("📖 使用说明", "📖 Usage guide"),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -1107,7 +1133,7 @@ Text(
                 modifier = Modifier.padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("", style = MaterialTheme.typography.titleLarge)
+                Text("⚠️", style = MaterialTheme.typography.titleLarge)
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = localizedText("请确保手机与目标设备在同一局域网内，\n且防火墙未阻止 8889 端口", "Make sure the phone and target device are on the same LAN,\nand that the firewall is not blocking port 8889"),
@@ -1288,7 +1314,7 @@ fun ProvidersScreen(viewModel: GatewayViewModel) {
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("", fontSize = MaterialTheme.typography.displayLarge.fontSize)
+                    Text("🔌", fontSize = MaterialTheme.typography.displayLarge.fontSize)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
                         text = localizedText("暂无服务商", "No providers yet"),
@@ -1414,7 +1440,7 @@ private fun ProviderCard(
                     }
                     IconButton(onClick = onToggleEnabled, modifier = Modifier.size(36.dp)) {
                         Text(
-                            if (provider.isEnabled) "" else "",
+                            if (provider.isEnabled) "🔴" else "🟢",
                             style = MaterialTheme.typography.titleSmall
                         )
                     }
@@ -1659,7 +1685,7 @@ private fun AddProviderDialog(
                 // 提示信息
                 if (selectedIndex != 4) {
                     Text(
-                        text = localizedText("已自动填充对应类型的默认配置，你可手动修改", "Default configuration for this type has been filled automatically. You can edit it manually"),
+                        text = localizedText("💡 已自动填充对应类型的默认配置，你可手动修改", "💡 Default configuration for this type has been filled automatically. You can edit it manually"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1944,7 +1970,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
         if (filterToolCall) fromDb = fromDb.filter { com.qtwl.gateway.ui.viewmodel.ModelCapabilityManager.getCapabilities(it.modelId).first }
         if (filterVision) fromDb = fromDb.filter { com.qtwl.gateway.ui.viewmodel.ModelCapabilityManager.getCapabilities(it.modelId).second }
         listOfNotNull(
-            AiModel(id = -1, modelId = "qtai-sj", displayName = localizedText("自动化切换", "Auto switch"), providerId = 0, isEnabled = true)
+            AiModel(id = -1, modelId = "qtai-sj", displayName = localizedText("🔄 自动化切换", "🔄 Auto switch"), providerId = 0, isEnabled = true)
         ) + fromDb
     }
 
@@ -1972,7 +1998,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("", fontSize = MaterialTheme.typography.displayLarge.fontSize)
+                Text("🤖", fontSize = MaterialTheme.typography.displayLarge.fontSize)
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
                     text = localizedText("暂无模型", "No models yet"),
@@ -2014,7 +2040,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    label = { Text("${tr("search_model")}") },
+                    label = { Text("🔍 ${tr("search_model")}") },
                     placeholder = { Text(tr("search_hint")) },
                     singleLine = true,
                     trailingIcon = {
@@ -2033,12 +2059,12 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                 FilterChip(
                     selected = filterToolCall,
                     onClick = { filterToolCall = !filterToolCall },
-                    label = { Text("") }
+                    label = { Text("🔧 工具调用") }
                 )
                 FilterChip(
                     selected = filterVision,
                     onClick = { filterVision = !filterVision },
-                    label = { Text("") }
+                    label = { Text("👁️ 视觉") }
                 )
             }
         }
@@ -2089,7 +2115,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                             } else {
                                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(localizedText("批量测速(自动开启)", "Batch speed test (auto-enable)"))
+                                Text(localizedText("🔍 批量测速(自动开启)", "🔍 Batch speed test (auto-enable)"))
                             }
                         }
                         // ★★ 手动添加模型按钮 ★★
@@ -2099,7 +2125,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(localizedText("手动添加", "Add manually"))
+                            Text(localizedText("✏️ 手动添加", "✏️ Add manually"))
                         }
                     }
                     // 🔇 错误自动关闭开关
@@ -2107,7 +2133,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("错误自动关闭", style = MaterialTheme.typography.bodyMedium)
+                        Text("🔇 错误自动关闭", style = MaterialTheme.typography.bodyMedium)
                         Spacer(modifier = Modifier.weight(1f))
                         val autoClose by viewModel.batchTestingAutoClose.collectAsState()
                         Switch(
@@ -2178,7 +2204,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                 item {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "$providerLabel",
+                        text = "📌 $providerLabel",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
@@ -2215,7 +2241,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
 
         AlertDialog(
             onDismissRequest = { showManualAddModel = false },
-            title = { Text(localizedText("手动添加模型", "Add model manually"), fontWeight = FontWeight.Bold) },
+            title = { Text(localizedText("✏️ 手动添加模型", "✏️ Add model manually"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     // 选择服务商
@@ -2344,7 +2370,7 @@ private fun ModelCard(model: AiModel, viewModel: GatewayViewModel) {
                     Switch(checked = qtaiSjEnabled, onCheckedChange = { viewModel.toggleQtaiSj() })
                     Spacer(Modifier.width(4.dp))
                     TextButton(onClick = { showBrainPicker = true }) {
-                        Text(if (brainModelId.isNotBlank()) "${ModelRouteKey.display(brainModelId)}" else localizedText("绑定", "Bind"), style = MaterialTheme.typography.labelSmall)
+                        Text(if (brainModelId.isNotBlank()) "🧠 ${ModelRouteKey.display(brainModelId)}" else localizedText("🧠绑定", "🧠 Bind"), style = MaterialTheme.typography.labelSmall)
                     }
                     if (showBrainPicker) {
                         val enabledModels by viewModel.enabledModels.collectAsState()
@@ -2389,7 +2415,7 @@ private fun ModelCard(model: AiModel, viewModel: GatewayViewModel) {
                     Text(localizedText("删除", "Delete"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.align(Alignment.CenterVertically))
                     Spacer(modifier = Modifier.weight(1f))
                     IconButton(onClick = { viewModel.toggleModelProxy(model) }, modifier = Modifier.size(32.dp)) {
-                        Text(if (model.useProxy) "" else "", style = MaterialTheme.typography.labelLarge)
+                        Text(if (model.useProxy) "🔄" else "🔗", style = MaterialTheme.typography.labelLarge)
                     }
                     Switch(checked = model.isEnabled, onCheckedChange = { viewModel.toggleModelEnabled(model) }, modifier = Modifier.height(24.dp))
                 }

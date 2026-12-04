@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -471,6 +472,64 @@ class GatewayViewModel(
     val enabledModels: StateFlow<List<AiModel>> = database.aiModelDao()
         .getEnabledModels()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // ★★★ 排行榜 ↔ 模型库 自动联动（首页开启/取消/删除模型 → 测速排行即时跟随）★★★
+    //
+    //  背景：以前 _pipelineStatus 只在 ViewModel init 时从数据库同步一次，
+    //        之后新增/删除/停用模型，排行榜一直显示旧数据，
+    //        用户必须重启 APP 或重新测速才能看到变化 —— 这就是「不同步」。
+    //
+    //  设计：
+    //    · 监听 Room 的 enabledModels Flow（数据库级响应式，插入/更新/删除都会发新值）
+    //    · 用 update{} 原子合并：保留已有测速结果，只做「补新 / 删旧 / 改名」
+    //    · 已删除的模型立即从排行消失；新开启的模型立即以「⏳ 等待中」出现
+    //
+    //  注意：这条链路只做「名单同步」，绝不改动 status/latencyMs，
+    //        所以「测速归测速」—— 已有测速结果不会被它清掉。
+    private val rankingSyncLaunched = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun startRankingSync() {
+        // 幂等：只启动一次（init 里调一次即可）
+        if (!rankingSyncLaunched.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            enabledModels.collect { list ->
+                if (list.isEmpty() && _pipelineStatus.value.isEmpty()) return@collect
+                val dbByKey = list.associateBy { it.routeKey }
+                _pipelineStatus.update { old ->
+                    val kept = old.filter { it.selectionKey in dbByKey }
+                        .map { item ->
+                            // 名称跟随数据库（改了别名/显示名即时生效）
+                            val m = dbByKey.getValue(item.selectionKey)
+                            item.copy(
+                                modelName = m.customAlias.ifBlank { m.displayName },
+                                providerId = m.providerId,
+                            )
+                        }
+                    val keptKeys = kept.mapTo(mutableSetOf()) { it.selectionKey }
+                    // 新增：数据库里有、排行里没有的 → 以等待中插入
+                    val added = list.filter { it.routeKey !in keptKeys }.map { m ->
+                        PipelineTestItem(
+                            modelId = m.modelId,
+                            modelName = m.customAlias.ifBlank { m.displayName },
+                            providerId = m.providerId,
+                            status = PipelineStatusMark.WAIT + "等待中",
+                            latencyMs = 0,
+                            isCurrent = false
+                        )
+                    }
+                    if (kept.isEmpty() && added.isEmpty()) emptyList() else kept + added
+                }
+                // 同步调度顺序：已测速的按延迟排前，未测速的排后
+                val ranked = _pipelineStatus.value
+                    .filter { PipelineStatusMark.isDone(it.status) }
+                    .sortedBy { it.latencyMs }
+                    .map { it.selectionKey }
+                com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
+                    ranked.ifEmpty { _pipelineStatus.value.map { it.selectionKey } }
+                savePipelineCache(_pipelineStatus.value)
+            }
+        }
+    }
 
     // ==================== 网关服务状态 ====================
     private val _serviceRunning = MutableStateFlow(false)
@@ -1024,6 +1083,8 @@ companion object {
 
     // ==================== 初始化 ====================
     init {
+        // ★ 排行榜联动：模型启停/增删即时同步到测速排行
+        startRankingSync()
         refreshTokenStats()
         loadProxyListFromPrefs()
         // ★★ 智能检测网关服务是否真正在运行 ★★
