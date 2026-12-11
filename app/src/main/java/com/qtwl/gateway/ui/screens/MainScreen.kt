@@ -151,7 +151,7 @@ fun MainScreen(
 
     // 导航栏只看「所属主标签」：二级页归属到它的入口标签
     val navSelected = when (selectedTab) {
-        5, 6, 7, 8 -> 4
+        5, 6, 7, 8, 10, 11 -> 4
         9 -> 2
         else -> selectedTab.coerceIn(0, 4)
     }
@@ -235,6 +235,9 @@ fun MainScreen(
                     7 -> InstancesScreen(viewModel)
                     8 -> StatsScreen(viewModel)
                     9 -> LocalModelScreen(viewModel, onBack = { selectedTab = 4 })
+                    // 10 = 多设备同步，11 = 远程站点
+                    10 -> SyncScreen(viewModel, onBack = { selectedTab = 4 })
+                    11 -> RemoteSitesScreen(viewModel, onBack = { selectedTab = 4 })
                     else -> HomeScreen(viewModel)
                 }
             }
@@ -538,8 +541,18 @@ Text(
                     )
                 }
 
-                // ★★ 自动测速间隔设置（滑块，5分钟~4小时）★★
+                // ★★ 自动测速间隔设置（下拉选择，5分钟~4小时）★★
+                //   v3.18.40：滑块改成点击下拉，因为滑块在手机上很难拖准
+                //   （5~240 共 47 个刻度，一根手指根本对不齐），
+                //   而且拖动时 onValueChange 会连发几十次导致界面抖动。
                 var intervalMinutes by remember { mutableStateOf(GatewayForegroundService.getPipelineInterval()) }
+                var intervalMenuOpen by remember { mutableStateOf(false) }
+                val intervalOptions = remember { listOf(5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240) }
+                fun intervalLabel(m: Int): String = when {
+                    m < 60 -> localizedText("${m}分钟", "${m}min")
+                    m % 60 == 0 -> localizedText("${m / 60}小时", "${m / 60}h")
+                    else -> localizedText("${m / 60}小时${m % 60}分", "${m / 60}h${m % 60}m")
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -550,35 +563,74 @@ Text(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.width(80.dp)
                     )
-                    com.qtwl.gateway.ui.components.IosSlider(
-                        value = intervalMinutes.toFloat(),
-                        onValueChange = { newVal ->
-                            val rounded = newVal.toInt().coerceIn(5, 240)
-                            intervalMinutes = rounded
-                        },
-                        onValueChangeFinished = {
-                            GatewayForegroundService.savePipelineInterval(intervalMinutes)
-                            // 测速正在运行时自动重启使新间隔生效
-                            if (pRunning) {
-                                viewModel.stopPipelineTest()
-                                viewModel.startPipelineTest()
+                    Box(modifier = Modifier.weight(1f)) {
+                        // 点击区域：整块可点，带下拉箭头
+                        Surface(
+                            onClick = { intervalMenuOpen = true },
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = intervalLabel(intervalMinutes),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = AppIcons.get("expand_more"),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                        },
-                        valueRange = 5f..240f,
-                        steps = 46, // 5,10,15,20...240 = 47个点, steps=46
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = when {
-                            intervalMinutes < 60 -> localizedText("${intervalMinutes}分钟", "${intervalMinutes}min")
-                            intervalMinutes % 60 == 0 -> localizedText("${intervalMinutes / 60}小时", "${intervalMinutes / 60}h")
-                            else -> localizedText("${intervalMinutes / 60}小时${intervalMinutes % 60}分", "${intervalMinutes / 60}h${intervalMinutes % 60}m")
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.width(70.dp)
-                    )
+                        }
+                        DropdownMenu(
+                            expanded = intervalMenuOpen,
+                            onDismissRequest = { intervalMenuOpen = false }
+                        ) {
+                            intervalOptions.forEach { m ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = intervalLabel(m),
+                                                color = if (m == intervalMinutes) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurface,
+                                                fontWeight = if (m == intervalMinutes) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                            if (m == intervalMinutes) {
+                                                Spacer(Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = AppIcons.get("check"),
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        intervalMenuOpen = false
+                                        if (m != intervalMinutes) {
+                                            intervalMinutes = m
+                                            GatewayForegroundService.savePipelineInterval(m)
+                                            // 测速正在运行时自动重启使新间隔生效
+                                            if (pRunning) {
+                                                viewModel.stopPipelineTest()
+                                                viewModel.startPipelineTest()
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // ★★ 测速倒计时显示 ★★
@@ -657,6 +709,50 @@ Text(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
+                    }
+                }
+
+                // ★★★ v3.18.40 通道动态（对齐 Docker v1.318.9 第⑥点）★★★
+                //   只读观测：在途请求数 / 峰值 / 最近 30 秒活跃模型数
+                //   绝不写 active_model_key，不参与调度，纯展示。
+                run {
+                    val inFlight = com.qtwl.gateway.service.GatewayForegroundService.inFlight.get()
+                    val peak = com.qtwl.gateway.service.GatewayForegroundService.inFlightPeak.get()
+                    val activeModels = com.qtwl.gateway.service.GatewayForegroundService.activeModelsWithin(30)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.get("bolt"),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            localizedText("通道动态", "Channel activity"),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = localizedText(
+                                "在途 $inFlight · 峰值 $peak · 活跃模型 ${activeModels.size}",
+                                "In-flight $inFlight · peak $peak · active models ${activeModels.size}"
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (inFlight > 0) {
+                            Canvas(modifier = Modifier.size(8.dp)) {
+                                drawCircle(color = Online)
+                            }
+                        }
                     }
                 }
 
@@ -1723,6 +1819,8 @@ private fun EditProviderDialog(
     var chatPath by remember { mutableStateOf(provider.chatPath ?: "") }
     var customId by remember { mutableStateOf(GatewayForegroundService.getProviderCustomId(provider.id)) }
     var showApiKey by remember { mutableStateOf(false) }
+    // ★★★ v3.18.40：支持 system 角色开关（此前是「假开关」，本版起真生效）★★★
+    var supportsSystemRole by remember { mutableStateOf(provider.supportsSystemRole) }
     var typeExpanded by remember { mutableStateOf(false) }
     val types = GatewayViewModel.PROVIDER_TYPES
     var selectedIndex by remember(type) { mutableStateOf(types.indexOfFirst { it.defaultType == type }.takeIf { it >= 0 } ?: 4) }
@@ -1849,8 +1947,19 @@ supportingText = {
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("API Key") },
-                    singleLine = true,
+                    label = { Text(localizedText("API Key", "API Key")) },
+                    placeholder = { Text(localizedText("多把 key 用英文逗号/换行分隔可自动轮转", "Multiple keys: comma/newline separated")) },
+                    minLines = 1,
+                    maxLines = 3,
+                    singleLine = false,
+                    supportingText = {
+                        val n = apiKey.split(",", "\n", ";").map { it.trim() }.filter { it.isNotBlank() }.distinct().size
+                        if (n > 1) Text(
+                            localizedText("已识别 $n 把密钥：请求会自动轮转，撞 429 自动换下一把",
+                                "$n keys detected: auto-rotate on 429"),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    },
                     visualTransformation = if (showApiKey) VisualTransformation.None
                         else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -1874,6 +1983,24 @@ supportingText = {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                // ★★★ v3.18.40：supportsSystemRole 真生效开关 ★★★
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(localizedText("上游支持 system 角色", "Upstream supports system role"),
+                            style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            localizedText("关闭时：system 消息会合并进第一条 user，兼容不支持 system 的上游",
+                                "Off: system messages merged into first user message"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = supportsSystemRole, onCheckedChange = { supportsSystemRole = it })
+                }
             }
         },
         confirmButton = {
@@ -1885,7 +2012,8 @@ supportingText = {
                         baseUrl = baseUrl.trimEnd('/'),
                         port = port,
                         apiKey = apiKey.ifBlank { null },
-                        chatPath = chatPath.ifBlank { null }
+                        chatPath = chatPath.ifBlank { null },
+                        supportsSystemRole = supportsSystemRole
                     )
                 )
                 GatewayForegroundService.saveProviderCustomId(provider.id, customId)

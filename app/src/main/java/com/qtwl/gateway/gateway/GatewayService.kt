@@ -52,6 +52,7 @@ import io.ktor.util.AttributeKey
 import io.ktor.utils.io.writeFully
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -254,15 +255,27 @@ class GatewayService(private val database: AppDatabase) {
                     }
                     try {
                         val models = database.aiModelDao().getEnabledModelsList()
-                        val modelList = models.map { model ->
-                            val displayName = if (model.customAlias.isNotBlank()) model.customAlias else model.displayName
-                            buildJsonObject {
-                                put("id", JsonPrimitive(model.modelId))
+                        // ★★ v3.18.40 对齐 Docker v1.318.9 第⑤点：对外 id 规则 ★★
+                        //   · 有 customAlias → 直接用别名（不加前缀），用户可以填 "我的GPT" 当模型名
+                        //   · 无别名 → "p<providerId>-<modelId>"，避免不同服务商同名模型（如 gpt-4o-mini）互相覆盖
+                        //   · 同时保留 model_id / raw_model_id，兼容旧客户端
+                        //   · 修掉「带 customAlias 的模型重复输出两条」的老问题（之前 id 和 alias 各发一条）
+                        val seenIds = LinkedHashSet<String>()
+                        val modelList = ArrayList<kotlinx.serialization.json.JsonObject>(models.size)
+                        for (model in models) {
+                            val alias = model.customAlias.trim()
+                            val publicId = if (alias.isNotBlank()) alias else "p${model.providerId}-${model.modelId}"
+                            if (!seenIds.add(publicId)) continue
+                            val displayName = alias.ifBlank { model.displayName }
+                            modelList += buildJsonObject {
+                                put("id", JsonPrimitive(publicId))
                                 put("object", JsonPrimitive("model"))
                                 put("owned_by", JsonPrimitive("custom"))
-                                put("model_id", JsonPrimitive(model.modelId))
+                                put("model_id", JsonPrimitive(publicId))
+                                put("raw_model_id", JsonPrimitive(model.modelId))
+                                put("provider_id", JsonPrimitive(model.providerId))
                                 put("display_name", JsonPrimitive(displayName))
-                                put("custom_alias", JsonPrimitive(model.customAlias))
+                                put("custom_alias", JsonPrimitive(alias))
                             }
                         }
                         // ★★ 加入 qtai-sj 虚拟模型（第三方APP也能选）★★
@@ -352,12 +365,21 @@ class GatewayService(private val database: AppDatabase) {
                         }
                         // 获取模型对应的服务商，转发
                         val models = database.aiModelDao().getEnabledModelsList()
-                        val targetModel = models.find { it.modelId == modelId } ?: models.firstOrNull()
+                        val targetModel = findModelByRequestedId(models, modelId) ?: models.firstOrNull()
                         if (targetModel == null) { call.respondText(openAIError(HttpStatusCode.NotFound, "Model $modelId not found").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
                         val provider = database.providerDao().getProviderById(targetModel.providerId)
                         if (provider == null || !provider.isEnabled) { call.respondText(openAIError(HttpStatusCode.NotFound, "Provider for $modelId not available").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
                         val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
-                        val upstreamBody = sanitizeRequestBody(chatBody.toString())
+                        // ★ v3.18.40：先把 model 还原成上游真实 id（别名/p编号反查），
+                        //   再按服务商能力处理 system role，最后才做参数清洗。
+                        val resolvedForUpstream = resolveModelId(models, modelId)
+                        val bodyWithRealModel = if (resolvedForUpstream != null && resolvedForUpstream.first != modelId) {
+                            val m = chatBody.toMutableMap().apply { put("model", JsonPrimitive(resolvedForUpstream.first)) }
+                            JsonObject(m).toString()
+                        } else chatBody.toString()
+                        val upstreamBody = sanitizeRequestBody(
+                            applySystemRolePolicy(bodyWithRealModel, provider.supportsSystemRole)
+                        )
                         val client = UpstreamClient.getClientForModel(targetModel.useProxy)
                         val req = okhttp3.Request.Builder().url("$upstreamUrl" + (provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"))
                             .post(upstreamBody.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
@@ -579,12 +601,21 @@ class GatewayService(private val database: AppDatabase) {
                         }
                         // 查找模型并转发
                         val models = database.aiModelDao().getEnabledModelsList()
-                        val targetModel = models.find { it.modelId == modelId } ?: models.firstOrNull()
+                        val targetModel = findModelByRequestedId(models, modelId) ?: models.firstOrNull()
                         if (targetModel == null) { call.respondText(openAIError(HttpStatusCode.NotFound, "Model $modelId not found").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
                         val provider = database.providerDao().getProviderById(targetModel.providerId)
                         if (provider == null || !provider.isEnabled) { call.respondText(openAIError(HttpStatusCode.NotFound, "Provider for $modelId not available").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
                         val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
-                        val upstreamBody = sanitizeRequestBody(chatBody.toString())
+                        // ★ v3.18.40：先把 model 还原成上游真实 id（别名/p编号反查），
+                        //   再按服务商能力处理 system role，最后才做参数清洗。
+                        val resolvedForUpstream = resolveModelId(models, modelId)
+                        val bodyWithRealModel = if (resolvedForUpstream != null && resolvedForUpstream.first != modelId) {
+                            val m = chatBody.toMutableMap().apply { put("model", JsonPrimitive(resolvedForUpstream.first)) }
+                            JsonObject(m).toString()
+                        } else chatBody.toString()
+                        val upstreamBody = sanitizeRequestBody(
+                            applySystemRolePolicy(bodyWithRealModel, provider.supportsSystemRole)
+                        )
                         val client = UpstreamClient.getClientForModel(targetModel.useProxy)
                         val req = okhttp3.Request.Builder().url("$upstreamUrl" + (provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: "/v1/chat/completions"))
                             .post(upstreamBody.toByteArray(Charsets.UTF_8).toRequestBody(DEFAULT_CT))
@@ -730,7 +761,7 @@ class GatewayService(private val database: AppDatabase) {
                         val input = body["input"] ?: throw Exception("input is required")
                         // 查找模型和提供商
                         val models = database.aiModelDao().getEnabledModelsList()
-                        val targetModel = models.find { it.modelId == modelId } ?: models.firstOrNull()
+                        val targetModel = findModelByRequestedId(models, modelId) ?: models.firstOrNull()
                         if (targetModel == null) { call.respondText(openAIError(HttpStatusCode.NotFound, "Model $modelId not found").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
                         val provider = database.providerDao().getProviderById(targetModel.providerId)
                         if (provider == null || !provider.isEnabled) { call.respondText(openAIError(HttpStatusCode.NotFound, "Provider for $modelId not available").second, ContentType.Application.Json, status = HttpStatusCode.NotFound); return@post }
@@ -1052,7 +1083,7 @@ class GatewayService(private val database: AppDatabase) {
     suspend fun prewarmConnection(modelId: String, timeoutMs: Long = 5000) {
         try {
             val models = database.aiModelDao().getEnabledModelsList()
-            val targetModel = models.find { it.modelId == modelId } ?: return
+            val targetModel = findModelByRequestedId(models, modelId) ?: return
             val provider = database.providerDao().getProviderById(targetModel.providerId) ?: return
             if (!provider.isEnabled) return
             val upstreamUrl = provider.resolvedBaseUrl.trimEnd('/')
@@ -1142,6 +1173,12 @@ private fun validateApiKey(call: ApplicationCall): Boolean {
 }
 
 private fun logAccess(call: ApplicationCall, modelId: String, statusCode: Int, durationMs: Long) {
+    // ★ v3.18.40 通道动态：记录该模型最近一次被调用（纯观测，零副作用）
+    try {
+        val pid = GatewayForegroundService.activeNodeProviderId
+        val realId = if (modelId == "qtai-sj") GatewayForegroundService.activeNodeName else modelId
+        if (realId.isNotBlank()) GatewayForegroundService.markModelUsed(pid, realId)
+    } catch (_: Throwable) { }
     val entry = mapOf<String, Any>(
         "time" to System.currentTimeMillis(),
         "ip" to (call.request.local.remoteHost ?: ""),
@@ -1166,6 +1203,134 @@ private fun logAccess(call: ApplicationCall, modelId: String, statusCode: Int, d
 
 private val proxyJson = Json { ignoreUnknownKeys = true; prettyPrint = false }
 private val DEFAULT_CT = "application/json".toMediaType()
+
+/**
+ * ★★★ v3.18.40 模型 ID 反查（向后兼容层）★★★
+ *
+ * 背景：/v1/models 现在对外输出
+ *   · 有别名 → 别名本身（如「我的GPT」）
+ *   · 无别名 → "p<providerId>-<modelId>"
+ * 但上游 API 只认原始 modelId，且老客户端仍可能用原始 modelId 请求。
+ *
+ * 所以这里做三路匹配（顺序即优先级）：
+ *   1. "p3-gpt-4o"  → 解析出 providerId=3, modelId=gpt-4o
+ *   2. customAlias == 传入值（别名命中）
+ *   3. modelId == 传入值（老客户端直接用原始 id）
+ *
+ * 命中后返回 (真实 modelId, 服务商ID?)，未命中返回 null。
+ */
+private fun resolveModelId(list: List<com.qtwl.gateway.data.model.AiModel>, requested: String): Pair<String, Long>? {
+    val id = requested.trim()
+    if (id.isEmpty()) return null
+    // ① p<num>-<modelId>
+    if (id.startsWith("p")) {
+        val dash = id.indexOf('-')
+        if (dash > 1) {
+            val pid = id.substring(1, dash).toLongOrNull()
+            val mid = id.substring(dash + 1)
+            if (pid != null && mid.isNotBlank()) {
+                val hit = list.firstOrNull { it.providerId == pid && it.modelId == mid }
+                if (hit != null) return hit.modelId to hit.providerId
+            }
+        }
+    }
+    // ② 别名命中（别名优先于原始 id，因为用户可能故意把别名设成另一个模型的 id）
+    list.firstOrNull { it.customAlias.isNotBlank() && it.customAlias.trim() == id }
+        ?.let { return it.modelId to it.providerId }
+    // ③ 原始 modelId 命中
+    list.firstOrNull { it.modelId == id }?.let { return it.modelId to it.providerId }
+    return null
+}
+
+/** 按请求 id 找模型对象（含别名/前缀反查），找不到返回 null */
+private fun findModelByRequestedId(
+    list: List<com.qtwl.gateway.data.model.AiModel>,
+    requested: String
+): com.qtwl.gateway.data.model.AiModel? {
+    val r = resolveModelId(list, requested) ?: return null
+    return list.firstOrNull { it.modelId == r.first && it.providerId == r.second }
+}
+
+/**
+ * ★★★ v3.18.40 对齐 Docker v1.318.9 第⑦点：supportsSystemRole 真生效 ★★★
+ *
+ * 背景：Provider.supportsSystemRole 这个字段一直存在，但全项目从来没读过 ——
+ *      典型「假开关」：UI 上勾不勾都一个样。
+ *
+ * 现在真正生效：
+ *   · supportsSystemRole = true  → 请求体原样发出（system 消息保留在 messages[0]）
+ *   · supportsSystemRole = false → 把 messages 里所有 role=system 的内容
+ *     合并进「第一条 user 消息」的最前面，并删掉 system 项。
+ *     这是给那些不接受 system role 的上游（部分国产/自建推理服务）兜底，
+ *     否则它们会直接 400。
+ *
+ * 注意：只动 messages，其余字段（temperature/tools/...）完全不碰。
+ */
+private fun applySystemRolePolicy(bodyJson: String, supportsSystemRole: Boolean): String {
+    if (supportsSystemRole) return bodyJson
+    return try {
+        val root = proxyJson.parseToJsonElement(bodyJson).jsonObject
+        val msgsEl = root["messages"] ?: return bodyJson
+        val msgs = msgsEl as? JsonArray ?: return bodyJson
+        val systems = msgs.filter {
+            (it as? JsonObject)?.get("role")?.jsonPrimitive?.contentOrNullCompat() == "system"
+        }
+        if (systems.isEmpty()) return bodyJson
+        // 提取 system 文本
+        val systemText = systems.joinToString("\n\n") { s ->
+            val c = (s as? JsonObject)?.get("content")
+            when {
+                c == null -> ""
+                c is JsonPrimitive -> c.contentOrNullCompat().orEmpty()
+                c is JsonArray -> c.joinToString("\n") {
+                    (it as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNullCompat()
+                        ?: it.jsonPrimitive.contentOrNullCompat().orEmpty()
+                }
+                else -> c.toString()
+            }
+        }.trim()
+        if (systemText.isBlank()) return bodyJson
+
+        val rest = msgs.filterNot {
+            (it as? JsonObject)?.get("role")?.jsonPrimitive?.contentOrNullCompat() == "system"
+        }.toMutableList()
+
+        // 把 system 内容注入第一条 user；若第一条不是 user，就在最前面插一条
+        val firstUserIdx = rest.indexOfFirst {
+            (it as? JsonObject)?.get("role")?.jsonPrimitive?.contentOrNullCompat() == "user"
+        }
+        if (firstUserIdx >= 0) {
+            val u = rest[firstUserIdx] as JsonObject
+            val oldContent = u["content"]
+            val mergedContent: JsonElement = when {
+                oldContent == null -> JsonPrimitive(systemText)
+                oldContent is JsonPrimitive -> JsonPrimitive(systemText + "\n\n" + (oldContent.contentOrNullCompat() ?: ""))
+                else -> JsonPrimitive(systemText + "\n\n" + oldContent.toString())
+            }
+            rest[firstUserIdx] = JsonObject(u.toMutableMap().apply { put("content", mergedContent) })
+        } else {
+            rest.add(
+                0,
+                buildJsonObject {
+                    put("role", JsonPrimitive("user"))
+                    put("content", JsonPrimitive(systemText))
+                }
+            )
+        }
+
+        val newRoot = JsonObject(root.toMutableMap().apply { put("messages", JsonArray(rest)) })
+        newRoot.toString()
+    } catch (_: Throwable) {
+        // 解析失败就原样返回，绝不让兜底逻辑把正常请求弄坏
+        bodyJson
+    }
+}
+
+/** JsonPrimitive 安全取字符串（顶层工具，不做扩展避免嵌套接收者问题） */
+private fun JsonPrimitive.contentOrNullCompat(): String? =
+    try { content } catch (_: Throwable) { null }
+
+/**  修正请求体中的参数，确保符合 OpenAI 标准和各模型限制 */
 private const val MAX_RETRIES = 3
 /**  修正请求体中的参数，确保符合 OpenAI 标准和各模型限制 */
 private fun sanitizeRequestBody(bodyStr: String): String {
@@ -2486,14 +2651,16 @@ private suspend fun pipeNormalResponse(
         val pipeStartTime = System.currentTimeMillis()
 
         val reqBody = rawBody.toRequestBody(DEFAULT_CT)
-        val request = okhttp3.Request.Builder()
-            .url(url)
-            .post(reqBody)
-            .apply {
-                if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}")
-            }
-            .build()
-
+        // ★★★ v3.18.40 每次尝试用不同的 key 构建请求（多 key 轮转；单 key 时行为与旧版完全一致）★★★
+        val requestOfKey: (String) -> okhttp3.Request = { key ->
+            okhttp3.Request.Builder()
+                .url(url)
+                .post(reqBody)
+                .apply {
+                    if (key.isNotBlank()) header("Authorization", "Bearer $key")
+                }
+                .build()
+        }
         // ★★ 出站抓包
         if (GatewayForegroundService.getDebugMode()) {
             com.qtwl.gateway.capture.PacketCapture.captureOut(
@@ -2506,14 +2673,26 @@ private suspend fun pipeNormalResponse(
         }
 
         val httpClient = if (useProxy) UpstreamClient.getOkHttpClient() else UpstreamClient.getDirectClient()
-
+        // ★★★ v3.18.40 服务商级限流排队（总开关默认关闭 → 直接放行，零开销）★★★
+        val limitReject = ProviderRateLimiter.acquireProviderAwait(provider.id)
+        if (limitReject != null) {
+            throw Exception(limitReject)
+        }
         var respBytes: ByteArray = byteArrayOf()
         var contentType: String = "application/json"
         var statusCode: HttpStatusCode = HttpStatusCode.OK
         var respCode: Int = 200
         var finishReason: String? = null
         withContext(Dispatchers.IO) {
-            val response = executeWithRetry(httpClient, request)
+            // ★★★ v3.18.40 多 key 轮转 + 同 key 指数退避（单 key 时等价于旧行为）★★★
+            val response = KeyPoolManager.executeWithKeyRotation(
+                providerId = provider.id,
+                rawApiKey = provider.apiKey,
+                client = httpClient,
+                maxSameKeyRetries = GatewayForegroundService.getSameModelRetry(),
+                rateLimitMaxWaitMs = GatewayForegroundService.getRateLimitRetryDelayMs(),
+                build = requestOfKey
+            )
             response.use { resp ->
                 respBytes = resp.body?.bytes() ?: byteArrayOf()
                 GatewayForegroundService.trafficDownloadBytes.addAndGet(respBytes.size.toLong())
@@ -2645,6 +2824,9 @@ private suspend fun pipeNormalResponse(
     } catch (e: Exception) {
         if (GatewayForegroundService.getDebugMode()) GatewayForegroundService.addDebugLog(" ERR /v1/$path: ${e.message?.take(80)}")
         throw e
+    } finally {
+        // ★★★ v3.18.40 释放服务商并发名额（限流总开关关闭时为空操作）★★★
+        ProviderRateLimiter.releaseProvider(provider.id)
     }
 }
 
@@ -2677,12 +2859,20 @@ private suspend fun pipeStreamResponse(
     val response = withContext(Dispatchers.IO) {
         try {
             val reqBody = rawBody.toRequestBody(DEFAULT_CT)
-            val request = okhttp3.Request.Builder()
-                .url(url).post(reqBody)
-                .apply { if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}") }
-                .build()
-            val resp = executeWithRetry(httpClient, request)
-            resp
+            // ★★★ v3.18.40 多 key 轮转（单 key 时等价于旧行为）★★★
+            KeyPoolManager.executeWithKeyRotation(
+                providerId = provider.id,
+                rawApiKey = provider.apiKey,
+                client = httpClient,
+                maxSameKeyRetries = GatewayForegroundService.getSameModelRetry(),
+                rateLimitMaxWaitMs = GatewayForegroundService.getRateLimitRetryDelayMs(),
+                build = { key ->
+                    okhttp3.Request.Builder()
+                        .url(url).post(reqBody)
+                        .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+                        .build()
+                }
+            )
         } catch (e: Exception) {
             if (GatewayForegroundService.getDebugMode()) GatewayForegroundService.addDebugLog(" STREAM HTTP ERR: ${e.message?.take(80)}")
             throw e
@@ -2968,19 +3158,23 @@ private suspend fun performAutoContinue(
             provider.chatPath?.let { if (it.startsWith("/")) it else "/$it" } ?: path
         } else path
         val url = resolvedUrl + upstreamPath
-
-        val request = okhttp3.Request.Builder()
-            .url(url)
-            .post(newBodyBytes.toRequestBody(DEFAULT_CT))
-            .apply {
-                if (!provider.apiKey.isNullOrBlank()) header("Authorization", "Bearer ${provider.apiKey}")
-            }
-            .build()
-
         val httpClient = if (useProxy) UpstreamClient.getOkHttpClient() else UpstreamClient.getDirectClient()
-
         val result: ByteArray? = withContext(Dispatchers.IO) {
-            val response = executeWithRetry(httpClient, request)
+            // ★★★ v3.18.40 续写请求同样走多 key 轮转（单 key 时等价于旧行为）★★★
+            val response = KeyPoolManager.executeWithKeyRotation(
+                providerId = provider.id,
+                rawApiKey = provider.apiKey,
+                client = httpClient,
+                maxSameKeyRetries = GatewayForegroundService.getSameModelRetry(),
+                rateLimitMaxWaitMs = GatewayForegroundService.getRateLimitRetryDelayMs(),
+                build = { key ->
+                    okhttp3.Request.Builder()
+                        .url(url)
+                        .post(newBodyBytes.toRequestBody(DEFAULT_CT))
+                        .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+                        .build()
+                }
+            )
             response.use { resp ->
                 val respBytes = resp.body?.bytes() ?: byteArrayOf()
                 GatewayForegroundService.trafficDownloadBytes.addAndGet(respBytes.size.toLong())

@@ -383,8 +383,8 @@ echo "terminal-ok"
 | v3.18.39 | **测速排行榜与模型库不同步**：首页开启/删除模型后，排行还是旧的，要重启 APP | `_pipelineStatus` 只在 ViewModel `init` 里从数据库同步一次，之后没有任何监听 | 用 Room 的 `enabledModels` Flow（数据库级响应式）在 ViewModel init 中 `collect`，`update{}` 原子合并：保留已有测速结果，只做「补新 / 删旧 / 改名」。测速归测速，结果不被清 |
 | v3.18.39 | **Release APK 装不上（解析包错误），体积 48.9MB 而非 60MB** | AGP 9.0.0 在 linux-aarch64 上 `optimizeXxxResources`（aapt2 optimize）只写 `output-metadata.json`，声明的 `resources-*-optimize.ap_` 不产出 → package 静默丢掉 `AndroidManifest.xml`/`resources.arsc`/`res/`，BUILD SUCCESSFUL 但包里只有 dex+so | `gradle.properties` 加 `android.enableResourceOptimizations=false`。校验标准：`unzip -l xx.apk \| grep -c "AndroidManifest.xml\|resources.arsc"` 必须 = 2，条数应 500 左右（非 142） |
 
-### 10.2 功能被覆盖丢失（朋友源码全量迁移特有）
 
+### 10.2 功能被覆盖丢失（朋友源码全量迁移特有）
 | 版本 | 症状 | 根因 | 解法 / 预防 |
 |---|---|---|---|
 | v3.18.31 | 预测式自动切换没了 | 朋友源码全量拉过来时覆盖自研代码 | 迁移后必须逐项核对自研功能符号（prewarmConnection/Shizuku 心跳/绿灯/手势），**与备份版 grep 对比找回** |
@@ -405,6 +405,10 @@ echo "terminal-ok"
 | 版本 | 症状 | 根因 | 解法 / 预防 |
 |---|---|---|---|
 | v3.18.37 | 后台测速「只有打开 APP 才跑」 | 测速循环挂在 `ViewModel.viewModelScope`（生命周期绑定 UI） | 后台循环挂**常驻前台服务**的独立作用域（PipelineSpeedRunner）；ViewModel 只做委托 |
+| v3.18.40 | **把 `try {` 插进已有 `try/catch` 内部，`finally` 挂到了外层 → 编译报错或异常语义错乱** | 改造主转发链路想加 finally 释放并发名额，但函数外层已有 try/catch，导致内层 try 无 catch 配对、finally 反而归属外层 | ① 加 try/finally 前先 `awk` 打印该函数的 try/catch/finally 骨架确认配对；② 外层已有 try/catch 时**不要新增内层 try**，直接把 finally 加在外层 catch 之后；③ 改完立刻编译，结构错误编译期即暴露 |
+| v3.18.40 | **嵌套 data class 调外部类的「成员扩展函数」→ "Outer class of non-inner class cannot be used as receiver"** | 在类内写 `private fun String.xxx()` 成员扩展，被嵌套 `data class Resp` 调用，Kotlin 不允许非 inner 嵌套类拿外部类当接收者 | 工具函数写成**顶层函数**或顶层对象的函数，不要写成类的成员扩展；跨嵌套类型共用时尤其如此 |
+| v3.18.40 | **`apply_file` 无法覆盖已存在文件**（写入失败/内容残缺） | 工具语义是「创建」而非「覆盖」 | 整文件重写先 `rm` 再 `create_file`；或改用 `edit_file` 精确替换。重写后回读关键行确认 |
+| v3.18.40 | **大批量新建文件后出现乱码/错字**（如 `toMutableSet<龄String>()`、`}` 写成 `}}`） | 长文本一次性写入的字符级输入失误 | ① 每写完大文件 `grep -n` 抽查关键声明行；② 编辑工具的 diff 必须逐行核对，尤其括号数；③ 改完立刻编译 |
 
 ### 10.5 版本 / 发布 / Git
 

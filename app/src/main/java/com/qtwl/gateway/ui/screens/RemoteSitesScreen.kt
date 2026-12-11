@@ -1,0 +1,519 @@
+package com.qtwl.gateway.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.qtwl.gateway.remote.RemoteClient
+import com.qtwl.gateway.remote.RemoteSite
+import com.qtwl.gateway.ui.viewmodel.GatewayViewModel
+import com.qtwl.gateway.utils.localizedText
+import kotlinx.coroutines.launch
+
+/**
+ * 远程站点（登录渠道）页
+ *
+ * 用途：把线上 Docker 版网关当成「远程管理面板」。
+ *   1. 添加站点：填自己的域名/服务器地址 + 账号密码
+ *   2. 登录 → 拿 token（支持两步验证）
+ *   3. 登录后直接看远程服务商/模型/概览，并能在 APP 内远程启停、同步模型
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RemoteSitesScreen(
+    viewModel: GatewayViewModel = viewModel(factory = GatewayViewModel.Factory()),
+    onBack: () -> Unit = {}
+) {
+    val scope = rememberCoroutineScope()
+    val client = remember { RemoteClient() }
+
+    var sites by remember { mutableStateOf(client.loadSites()) }
+    var editing by remember { mutableStateOf<RemoteSite?>(null) }
+    var showAdd by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf("") }
+
+    // 已登录站点的远程数据
+    var activeId by remember { mutableStateOf("") }
+    var remoteProviders by remember { mutableStateOf<List<Map<String, String>>>(emptyList()) }
+    var remoteModels by remember { mutableStateOf<List<Map<String, String>>>(emptyList()) }
+    var remoteStats by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var loading by remember { mutableStateOf(false) }
+
+    fun reload() { sites = client.loadSites() }
+
+    fun loadRemote(site: RemoteSite) {
+        scope.launch {
+            loading = true
+            activeId = site.id
+            remoteStats = client.fetchStats(site).getOrDefault(emptyMap())
+            remoteProviders = client.fetchProviders(site).getOrDefault(emptyList())
+            remoteModels = client.fetchModels(site).getOrDefault(emptyList())
+            loading = false
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(localizedText("🌐 远程站点（登录渠道）", "🌐 Remote sites (login channels)")) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "返回") }
+                }
+            )
+        },
+        containerColor = MaterialTheme.colorScheme.background
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            localizedText("💡 说明", "💡 About"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            localizedText(
+                                "添加你自己的线上 Docker 版地址（域名或 IP:端口），登录后可在本 APP 内直接远程管理那台网关：看服务商/模型、远程启停、同步模型。",
+                                "Add your own online Docker gateway (domain or IP:port). After logging in you can manage it right here: view providers/models, toggle them, sync models."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            if (statusText.isNotBlank()) {
+                item {
+                    Text(
+                        statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (statusText.startsWith("❌")) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        localizedText("站点列表", "Sites"),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    FilledTonalButton(onClick = { showAdd = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(localizedText("添加站点", "Add site"))
+                    }
+                }
+            }
+
+            if (sites.isEmpty()) {
+                item {
+                    Text(
+                        localizedText("还没有站点。点击「添加站点」填你自己的线上地址。", "No site yet. Tap Add site to enter your online address."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            items(sites, key = { it.id }) { site ->
+                val loggedIn = site.isLoggedIn()
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (site.id == activeId) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                site.name.ifBlank { site.normalizedBase() },
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Surface(
+                                color = if (loggedIn) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.15f),
+                                shape = MaterialTheme.shapes.small
+                            ) {
+                                Text(
+                                    if (loggedIn) localizedText("已登录", "Signed in")
+                                    else localizedText("未登录", "Signed out"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (loggedIn) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            site.normalizedBase(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (loggedIn) {
+                            Text(
+                                localizedText("账号：", "Account: ") + site.displayName.ifBlank { site.username } +
+                                    site.role.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (!loggedIn) {
+                                TextButton(onClick = { editing = site }) {
+                                    Text(localizedText("登录", "Sign in"))
+                                }
+                            } else {
+                                TextButton(onClick = { loadRemote(site) }) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(localizedText("打开", "Open"))
+                                }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        client.logout(site)
+                                        reload()
+                                        if (activeId == site.id) {
+                                            activeId = ""
+                                            remoteProviders = emptyList()
+                                            remoteModels = emptyList()
+                                            remoteStats = emptyMap()
+                                        }
+                                        statusText = localizedText("已退出 ${site.name}", "Signed out of ${site.name}")
+                                    }
+                                }) {
+                                    Icon(Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(localizedText("退出", "Sign out"))
+                                }
+                            }
+                            TextButton(onClick = { editing = site }) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(localizedText("编辑", "Edit"))
+                            }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(onClick = {
+                                client.deleteSite(site.id)
+                                reload()
+                                if (activeId == site.id) activeId = ""
+                            }) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = localizedText("删除站点", "Delete site"),
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---------- 远程数据面板 ----------
+            if (activeId.isNotBlank()) {
+                val active = sites.firstOrNull { it.id == activeId }
+                if (active != null) {
+                    item {
+                        HorizontalDivider()
+                    }
+                    item {
+                        Text(
+                            localizedText("📡 远程：", "📡 Remote: ") + (active.name.ifBlank { active.normalizedBase() }),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (loading) {
+                        item {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text(localizedText("读取中…", "Loading…"), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+
+                    if (remoteStats.isNotEmpty()) {
+                        item {
+                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(localizedText("概览", "Overview"), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                                    remoteStats.entries.take(12).forEach { (k, v) ->
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(k, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(v, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (remoteProviders.isNotEmpty()) {
+                        item {
+                            Text(
+                                localizedText("服务商（${remoteProviders.size}）", "Providers (${remoteProviders.size})"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        items(remoteProviders) { p ->
+                            val id = p["id"] ?: p["providerId"] ?: ""
+                            val name = p["name"] ?: p["displayName"] ?: "P$id"
+                            val enabled = (p["enabled"] ?: p["isEnabled"] ?: "true").let { it == "true" || it == "1" }
+                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                        Text(
+                                            p["baseUrl"] ?: p["type"] ?: "",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Switch(
+                                        checked = enabled,
+                                        onCheckedChange = { on ->
+                                            if (id.isBlank()) return@Switch
+                                            scope.launch {
+                                                val r = client.toggleProvider(active, id, on)
+                                                statusText = r.getOrNull()?.let { "✅ $it" }
+                                                    ?: ("❌ " + (r.exceptionOrNull()?.message ?: ""))
+                                                loadRemote(active)
+                                            }
+                                        },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (remoteModels.isNotEmpty()) {
+                        item {
+                            Text(
+                                localizedText("模型（${remoteModels.size}）", "Models (${remoteModels.size})"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        items(remoteModels.take(60)) { m ->
+                            val modelId = m["modelId"] ?: m["model"] ?: ""
+                            val providerId = m["providerId"] ?: ""
+                            val display = m["customAlias"]?.takeIf { it.isNotBlank() }
+                                ?: m["displayName"] ?: modelId
+                            val enabled = (m["enabled"] ?: m["isEnabled"] ?: "true").let { it == "true" || it == "1" }
+                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(display, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "P$providerId · $modelId",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Switch(
+                                        checked = enabled,
+                                        onCheckedChange = { on ->
+                                            if (modelId.isBlank()) return@Switch
+                                            scope.launch {
+                                                val r = client.toggleModel(active, providerId, modelId, on)
+                                                statusText = r.getOrNull()?.let { "✅ $it" }
+                                                    ?: ("❌ " + (r.exceptionOrNull()?.message ?: ""))
+                                                loadRemote(active)
+                                            }
+                                        },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- 添加 / 登录 站点对话框 ----------
+    if (showAdd || editing != null) {
+        RemoteSiteDialog(
+            initial = editing,
+            onDismiss = { showAdd = false; editing = null },
+            onSaved = { reload(); showAdd = false; editing = null },
+            onStatus = { statusText = it }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteSiteDialog(
+    initial: RemoteSite?,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+    onStatus: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val client = remember { RemoteClient() }
+
+    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
+    var baseUrl by remember { mutableStateOf(initial?.baseUrl.orEmpty()) }
+    var username by remember { mutableStateOf(initial?.username.orEmpty()) }
+    var password by remember { mutableStateOf(initial?.password.orEmpty()) }
+    var totp by remember { mutableStateOf("") }
+    var needTotp by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf("") }
+
+    fun doLogin() {
+        scope.launch {
+            busy = true
+            msg = localizedText("连接中…", "Connecting…")
+            val site = (initial ?: RemoteSite()).copy(
+                name = name.trim(),
+                baseUrl = baseUrl.trim(),
+                username = username.trim(),
+                password = password
+            )
+            val pingErr = client.ping(site)
+            if (pingErr != null) {
+                msg = "❌ $pingErr"
+                busy = false
+                return@launch
+            }
+            val out = client.login(site, totp)
+            if (out.needTotp) {
+                needTotp = true
+                msg = localizedText("请输入两步验证码", "Enter 2FA code")
+                busy = false
+                return@launch
+            }
+            if (out.ok) {
+                msg = localizedText("✅ 登录成功", "✅ Signed in")
+                onStatus(msg)
+                onSaved()
+            } else {
+                msg = "❌ " + out.message
+            }
+            busy = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial?.isLoggedIn() == true) localizedText("编辑站点", "Edit site") else localizedText("添加 / 登录站点", "Add / sign in site")) },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, singleLine = true,
+                    label = { Text(localizedText("备注名（如：香港服务器）", "Label (e.g. HK server)")) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = baseUrl, onValueChange = { baseUrl = it }, singleLine = true,
+                    label = { Text(localizedText("地址", "Address")) },
+                    placeholder = { Text("https://gw.example.com 或 1.2.3.4:18080") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = username, onValueChange = { username = it }, singleLine = true,
+                    label = { Text(localizedText("账号", "Username")) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = password, onValueChange = { password = it }, singleLine = true,
+                    label = { Text(localizedText("密码", "Password")) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (needTotp) {
+                    OutlinedTextField(
+                        value = totp, onValueChange = { totp = it.filter { c -> c.isDigit() }.take(6) },
+                        singleLine = true,
+                        label = { Text(localizedText("两步验证码", "2FA code")) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (msg.isNotBlank()) {
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (msg.startsWith("❌")) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary
+                    )
+                }
+                Button(
+                    enabled = !busy && baseUrl.isNotBlank(),
+                    onClick = { doLogin() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text(
+                        if (needTotp) localizedText("提交验证码", "Submit code")
+                        else localizedText("登录", "Sign in")
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                // 仅保存配置不登录
+                client.upsertSite(
+                    (initial ?: RemoteSite()).copy(
+                        name = name.trim(), baseUrl = baseUrl.trim(),
+                        username = username.trim(), password = password
+                    )
+                )
+                onSaved()
+            }) { Text(localizedText("仅保存", "Save only")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(localizedText("取消", "Cancel")) }
+        }
+    )
+}

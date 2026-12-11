@@ -5,6 +5,8 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -201,6 +203,22 @@ fun SettingsScreen(
                 subtitle = localizedText("备份、导入导出、清理", "Backup, import/export, cleanup"),
                 showArrow = true,
                 onClick = { onNavigate(5) }
+            )
+            com.qtwl.gateway.ui.theme.HyperOsItem(
+                icon = Icons.Outlined.Sync,
+                iconTint = com.qtwl.gateway.ui.theme.HyperOsColors.Accent,
+                title = localizedText("🔄 多设备同步", "🔄 Multi-device sync"),
+                subtitle = localizedText("FTP/SFTP/WebDAV 远程同步，删除需对方同意", "Sync via FTP/SFTP/WebDAV; deletions need approval"),
+                showArrow = true,
+                onClick = { onNavigate(10) }
+            )
+            com.qtwl.gateway.ui.theme.HyperOsItem(
+                icon = Icons.Outlined.Public,
+                iconTint = com.qtwl.gateway.ui.theme.HyperOsColors.Accent,
+                title = localizedText("🌐 远程站点", "🌐 Remote sites"),
+                subtitle = localizedText("绑定线上 Docker 版地址，远程管理网关", "Bind online Docker gateway and manage it remotely"),
+                showArrow = true,
+                onClick = { onNavigate(11) }
             )
             com.qtwl.gateway.ui.theme.HyperOsItem(
                 icon = Icons.Outlined.Lan,

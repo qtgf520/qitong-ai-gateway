@@ -78,6 +78,8 @@ class GatewayForegroundService : Service() {
 
         val app = application as GatewayApplication
         gatewayService = GatewayService(app.database)
+        // ★★★ v3.18.40：如用户开启过自动同步，服务启动后自动拉起后台同步循环（幂等）★★★
+        runCatching { com.qtwl.gateway.sync.SyncScheduler.start(app) }
         wakeEnabled = getWakeEnabled()
         // ★★★ 恢复持久化的总流量统计（APP内使用）★★★ 通知栏流量不从持久化恢复，重启即清零
         totalUploadBytes.set(getSavedTraffic("total_upload"))
@@ -368,6 +370,13 @@ class GatewayForegroundService : Service() {
         private const val KEY_CONTINUOUS_CHAT = "continuous_chat" //  连续对话模式 
         private const val DISABLED_SKILLS = "disabled_skills" //  禁用的技能编码列表 
         private const val KEY_PIPELINE_INTERVAL = "pipeline_interval_minutes" //  自动测速间隔（分钟）
+        // ★★★ v3.18.40 上游稳定性（对齐 Docker v1.318.9）
+        private const val KEY_LIMITS_ENFORCED = "limits_enforced"                 // 服务商限流总开关（默认 false=不限）
+        private const val KEY_SAME_MODEL_RETRY = "same_model_retry"               // 单把 key 最大尝试次数
+        private const val KEY_RATE_LIMIT_RETRY = "rate_limit_retry"               // 429 时同 key 重试次数
+        private const val KEY_KEY_RETRY_DELAY_MS = "key_retry_delay_ms"           // 换 key 基础间隔
+        private const val PREFIX_PROVIDER_RPM = "provider_limit_"                 // provider_limit_<id>_rpm
+        private const val PREFIX_PROVIDER_CONC = "provider_limit_"                // provider_limit_<id>_conc
         private const val DEFAULT_PORT = 8889
         private const val DEFAULT_PROXY_PORT = 7890
 
@@ -386,6 +395,46 @@ val totalDownloadBytes = java.util.concurrent.atomic.AtomicLong(0L)   //  APP内
         @Volatile var lastDownloadBytes: Long = 0L
         @Volatile var idleCount: Int = 0
         @Volatile var lastActivityTime: Long = 0L  //  最后活跃时间戳（毫秒）
+
+        // ★★★ v3.18.40 通道动态观测（对齐 Docker v1.318.9 第⑥点）★★★
+        //   · inFlight：当前在途请求数（请求进 → +1，出 → -1）
+        //   · lastModelAt：每个模型最近一次被调用的时间戳（只读观测，绝不写 active_model_key）
+        //   纯观测指标，不参与任何调度决策，零副作用。
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val inFlightPeak = java.util.concurrent.atomic.AtomicInteger(0)
+        val lastModelAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+        /** 请求进入：计数 +1 并刷新峰值 */
+        fun beginRequest() {
+            val now = inFlight.incrementAndGet()
+            if (now > inFlightPeak.get()) inFlightPeak.set(now)
+            lastActivityTime = System.currentTimeMillis()
+        }
+
+        /** 请求结束：计数 -1，不低于 0 */
+        fun endRequest() {
+            if (inFlight.decrementAndGet() < 0) inFlight.set(0)
+            lastActivityTime = System.currentTimeMillis()
+        }
+
+        /** 记录某模型被调用（key = "providerId::modelId"） */
+        fun markModelUsed(providerId: Long, modelId: String) {
+            lastModelAt[com.qtwl.gateway.data.model.ModelRouteKey.encode(providerId, modelId)] =
+                System.currentTimeMillis()
+        }
+
+        /** 读取「最近 N 秒内活跃过的模型 key」 */
+        fun activeModelsWithin(seconds: Int): List<String> {
+            val cutoff = System.currentTimeMillis() - seconds * 1000L
+            return lastModelAt.entries.filter { it.value >= cutoff }.map { it.key }
+        }
+
+        /** 清零通道动态统计（用户在 UI 上点「重置」时用） */
+        fun resetChannelRuntime() {
+            inFlight.set(0)
+            inFlightPeak.set(0)
+            lastModelAt.clear()
+        }
 
         // ★★ 当前网关实例（供预测预热/远程调用）★★
         @Volatile var currentGatewayService: com.qtwl.gateway.gateway.GatewayService? = null
@@ -462,6 +511,51 @@ val totalDownloadBytes = java.util.concurrent.atomic.AtomicLong(0L)   //  APP内
             GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit().putBoolean(KEY_AUTO_CONTINUE_ON_LENGTH, enabled).apply()
         }
         fun getAutoContinueOnLength(): Boolean = GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).getBoolean(KEY_AUTO_CONTINUE_ON_LENGTH, false)
+
+        // ★★★ v3.18.40 上游稳定性配置读取（对齐 Docker v1.318.9）
+        /** 服务商限流总开关：默认 false = 完全不限、不排队（延续 APP「聊天不断线」底线） */
+        fun getLimitsEnforced(): Boolean =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).getBoolean(KEY_LIMITS_ENFORCED, false)
+
+        fun saveLimitsEnforced(enabled: Boolean) {
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit().putBoolean(KEY_LIMITS_ENFORCED, enabled).apply()
+        }
+
+        /** 单把 key 最大尝试次数（含首次），默认 2；仅在多 key 或可重试错误时才有第二次 */
+        fun getSameModelRetry(): Int =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).getInt(KEY_SAME_MODEL_RETRY, 2).coerceIn(1, 4)
+
+        fun saveSameModelRetry(n: Int) {
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit().putInt(KEY_SAME_MODEL_RETRY, n.coerceIn(1, 4)).apply()
+        }
+
+        /** 429 时同 key 重试等待上限（毫秒），默认 2500 */
+        fun getRateLimitRetryDelayMs(): Long =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).getInt(KEY_RATE_LIMIT_RETRY, 2500).toLong().coerceIn(0L, 10_000L)
+
+        /** 换 key 基础间隔（毫秒），默认 600 */
+        fun getKeyRetryDelayMs(): Long =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).getInt(KEY_KEY_RETRY_DELAY_MS, 600).toLong().coerceIn(0L, 5_000L)
+
+        /** 服务商每分钟请求上限，0 = 不限（默认 0） */
+        fun getProviderRpmLimit(providerId: Long): Int =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0)
+                .getInt("${PREFIX_PROVIDER_RPM}${providerId}_rpm", 0).coerceAtLeast(0)
+
+        fun saveProviderRpmLimit(providerId: Long, rpm: Int) {
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit()
+                .putInt("${PREFIX_PROVIDER_RPM}${providerId}_rpm", rpm.coerceAtLeast(0)).apply()
+        }
+
+        /** 服务商并发上限，0 = 不限（默认 0） */
+        fun getProviderConcurrencyLimit(providerId: Long): Int =
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0)
+                .getInt("${PREFIX_PROVIDER_CONC}${providerId}_conc", 0).coerceAtLeast(0)
+
+        fun saveProviderConcurrencyLimit(providerId: Long, conc: Int) {
+            GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit()
+                .putInt("${PREFIX_PROVIDER_CONC}${providerId}_conc", conc.coerceAtLeast(0)).apply()
+        }
 
         fun saveQtaiSjEnabled(enabled: Boolean) {
             GatewayApplication.getInstance().getSharedPreferences(PREF_NAME, 0).edit().putBoolean(KEY_QTAI_SJ_ENABLED, enabled).apply()
