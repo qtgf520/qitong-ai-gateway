@@ -3,6 +3,38 @@
 > 签名证书：qitong.jks (别名: qitong)
 > 最后更新：2026-12-12
 ---
+## 🔄 v3.18.47（正式发布）
+> 主题：**合入上游 6 个提交（模型路由/流式中继/Android 7 兼容/JVM 测试）+ 升版本发布**
+
+### 🔀 一、拉取合并上游更新
+从远端 `main` 拉取并**快进合并**（本地 0 领先、上游 6 个提交，无冲突）：
+
+| 提交 | 内容 |
+|---|---|
+| `cb73901` | **Android 7 兼容**：进程检查、超时处理、后台日志都改为兼容 API 24/25 的写法（新增 `utils/ProcessCompat.kt`） |
+| `e505879` | **模型路由一致性**：公开模型名解析 + 路由规则、代理设置、服务商限制统一生效（新增 `gateway/GatewayModels.kt`、`gateway/UpstreamPayload.kt`） |
+| `7a2e57d` | **流式响应优化**：聊天事件增量推送，续写完成后才发 `DONE`（避免客户端提前断流） |
+| `c662d8a` | 新增 JVM 测试：用回环服务商真实跑通网关路由 |
+| `8491d7a` | 在 Kotlin 版本目录中声明 JVM 测试依赖 |
+| `4adcd66` | 上述内容的 PR #4 合并提交 |
+
+**合并前做了三重保护：**
+1. 先 `git ls-remote` 确认三个远端真实 HEAD，发现 GitHub 已是 `4adcd66`（比本地新 6 个提交）
+2. 确认 `4adcd66` **包含**我们 v3.18.46 的全部新文件（`SecurityActivity.kt` / `shortcuts.xml` / `RemoteWebAdminScreen.kt` / `RemoteStatusSync.kt` 都在），不是被回退
+3. 合并前打了 **99MB 完整工作区快照**，并确认「本地 0 领先 → 可快进」，零冲突风险
+
+> 拉取方式：因本地直连 GitHub 仍报 `GnuTLS recv error (-110)`，
+> 改用香港服务器 `git clone` → `git bundle create --all` → scp 回本地 → `git fetch <bundle>` → `git merge --ff-only`。
+> bundle 100029478 字节、md5 `a4cd14ef…` 两端核对一致。
+
+### 🛡 二、构建验证
+- `compileFormalDebugKotlin` 通过 + 双轨 `clean assembleRelease` 通过（3m26s）
+- 构建过程中 NDK `llvm-objcopy: unknown argument '-o'` 是并行任务的告警噪音，**不影响产物**
+- APK：**501 条目 / 16 个 native 库 / manifest+arsc=2**，与 v3.18.46 结构完全一致，无缺失
+- 50188375 / 50188387 字节，双轨同 qitong 证书（SHA-256 `c3f6f55c…`）
+- 正式版 `3.18.47`（vC=236）/ 测试版 `3.18.47-33`
+---
+
 ## 🔄 v3.18.46（正式发布）
 > 主题：**修复远程同步全线不可用（FTP/SFTP/WebDAV）+ 长按图标进入安全维护页**
 
