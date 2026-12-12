@@ -3,6 +3,46 @@
 > 签名证书：qitong.jks (别名: qitong)
 > 最后更新：2026-12-12
 ---
+## 🔄 v3.18.45（正式发布）
+> 主题：**彻底修「打开管理后一直闪屏」——真凶是 WebView 被埋在 Compose 的毛玻璃子树里，前两版都在治症状**
+
+### 🎯 真根因（第四版才挖到位）
+`MainScreen.kt` 的真实层级：
+```
+Box(Modifier.layerBackdrop(glassBackdrop))     ← 逐帧采样下层像素做毛玻璃
+  AnimatedContent(滑入/淡入转场)                ← 动画容器
+    RemoteSitesScreen(列表)                     ← 自身多个 state 会重组
+      RemoteWebAdminScreen(WebView)             ← ★ WebView 被埋在这里
+  Box { LiquidGlassBottomNav }                  ← 悬浮玻璃胶囊，动效不停
+```
+- WebView 是原生 View（Surface/Texture 合成）。外层 `layerBackdrop` 为了模糊正确要**不断重新采样下层内容** → 把 WebView 拖进每帧重绘（页面静止时也在画）
+- 兄弟节点（列表 / 玻璃胶囊）任何重组都会让 Compose 重新定位/测量 WebView
+- 两者叠加 = **画面持续抖动**，就是用户看到的「一直闪」
+
+**这也解释了为什么 v3.18.43/v3.18.44 改注入、改进度条完全无效 —— 那些不是根因。**
+
+### ✅ 修法：让 WebView 彻底离开 Compose 渲染管线
+1. **整页搬进纯原生 `android.app.Dialog`**（独立 Window + 独立 View 层级）
+   - 顶栏、进度条、WebView 全部用原生 `LinearLayout`/`TextView`/`ProgressBar` 手搭
+   - Compose 侧只保留一个 `DisposableEffect`，负责「建窗口 / 关窗口」，不渲染任何页面内容
+2. **双保险**：Dialog 显示时把 Activity 内容根 View 置 `INVISIBLE`
+   - Window 叠加只保证画面盖住，**不保证底层停止绘制**；置 INVISIBLE 直接跳过底层 draw pass
+   - 退出时恢复原 visibility，Compose 状态完全不受影响
+3. 进度条回归原生 `ProgressBar`，固定 2dp 高度槽位（高度永不变化）
+4. WebView 给不透明背景 `#0B0D12`，避免透出底层
+5. 关闭时 `stopLoading → about:blank → removeAllViews → destroy` 完整释放
+
+### 🐞 顺带修的隐患
+- 上一版 `webViewRef` 用的是**顶层全局变量**，多站点切换会拿到旧 WebView 引用 → 改为**闭包直接持有**，杜绝串台
+- token 校验改成真值判断（`t && t!=='null' && t!=='undefined'`）—— 字符串 `"null"` 在 JS 里是 truthy，会「跳过登录 → API 401 → 再跳 /login」形成回环
+
+### 🛡 质量保障
+- `compileFormalDebugKotlin` 通过 + 双轨 `clean assembleRelease` 通过（3m32s）
+- APK：500 条目、`AndroidManifest.xml`+`resources.arsc` = 2、50191288 / 50191300 字节
+- 双轨同 qitong 证书（SHA-256 `c3f6f55c…`）
+- 正式版 `3.18.45`（vC=234）/ 测试版 `3.18.45-31`
+---
+
 ## 🔄 v3.18.44（正式发布）
 > 主题：**彻底修「打开管理后浏览器区域一直闪」**（v3.18.43 的进度条高度抖动是元凶）
 

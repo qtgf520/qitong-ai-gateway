@@ -9,7 +9,7 @@
 > Recommended: Uninstall old version OR clear app data → Install new version → Import backup.
 
 > **包名 / Package：** `com.qtwl.gateway`  
-> **最新版本 / Latest：** v3.18.44 (versionCode=233)  
+> **最新版本 / Latest：** v3.18.45 (versionCode=234)  
 > **开源协议 / License：** Apache 2.0  
 > **语言 / Languages：** 🌐 15 languages (CN/EN/JP/KR/FR/DE/ES/RU/PT/VN/TH/AR/HI/ID)
 > **官方QQ群 / QQ Group：** [1007488535](https://qm.qq.com/q/1007488535) 💬
@@ -179,6 +179,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full changelog.
 
 | Version | Key Features |
 |:--------|:-------------|
+| **v3.18.45** | 🎯 **真凶定位：WebView 被埋在 Compose 毛玻璃子树里致持续闪屏** — `MainScreen` 层级为 `Box(layerBackdrop 毛玻璃) > AnimatedContent(转场) > RemoteSitesScreen(列表) > RemoteWebAdminScreen(WebView)` 外加悬浮玻璃胶囊；`layerBackdrop` 需逐帧采样下层像素做模糊 → 把 WebView 拖进每帧重绘；兄弟节点重组又反复重测布局 → 画面持续抖动。前两版改注入/改进度条无效正因如此。修法：整页搬进**纯原生 `android.app.Dialog`**（顶栏/进度条/WebView 全用原生 View 手搭，Compose 只负责开关窗口）+ Dialog 显示时把 Activity 内容根 View 置 `INVISIBLE` 跳过底层 draw pass。附带修 `webViewRef` 全局变量串台、token 真值校验防 `"null"` 回环。双轨 v3.18.45 / v3.18.45-31（vC=234） |
 | **v3.18.44** | 🎯 **彻底修「打开管理后浏览器一直闪」** — 真根因：进度条与 WebView 同列在 `Column` 里、高度随 `progress` 在 4dp↔0dp 抖动，而线上管理页大量轮询（1s/4s/8s 多个 setInterval）让 progress 在 99↔100 反复横跳 → WebView 高度反复重测 → 页面反复 relayout。修法：①进度条改 overlay 恒定 3dp 完全不参与 WebView 测量、②WebView 抽成独立 skippable 子组件（`onProgress` 用 remember 稳定 lambda）、③允许写进度 100 让进度条正常消失。双轨 v3.18.44 / v3.18.44-30（vC=233） |
 | **v3.18.43** | 🌐 **修「打开管理」爆闪 + 通知栏对齐 APP 样式** — 爆闪三根因全铲：①`AndroidView` factory 里写 Compose state 致反复重建（改普通 holder 类）、②`onPageFinished` 兜底 reload 无上限（`compareAndSet` 限 1 次）、③`shouldInterceptRequest` 拦截与真实导航互扰（改 `loadDataWithBaseURL` 单次导航）；附带修进度条条件插入改恒定 slot + `DisposableEffect` 释放 WebView。通知栏改 APP 同款：`🟢 线上网关 · 站点 · 模型` 标题 + 📊在途/📈当前模型/🌐地址分节 + 多站点逐行灯标，小图标统一 `ic_menu_share`，内容不变不重建。双轨 v3.18.43 / v3.18.43-29（vC=232） |
 | **v3.18.42** | 🌐 **远程站点「打开管理」直进线上后台（免登录）** — 点站点直接 WebView 打开线上完整管理页并注入 `qt_token`/`qt_user`/`qt_role` 免登录；站点可展开/收起显示独立原生面板；通知栏支持按站固定显示。双轨 v3.18.42 / v3.18.42-28（vC=231） |
