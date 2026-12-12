@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qtwl.gateway.remote.RemoteClient
 import com.qtwl.gateway.remote.RemoteSite
+import com.qtwl.gateway.remote.RemoteStatusSync
 import com.qtwl.gateway.ui.viewmodel.GatewayViewModel
 import com.qtwl.gateway.utils.localizedText
 import kotlinx.coroutines.launch
@@ -55,6 +56,8 @@ fun RemoteSitesScreen(
     var remoteModels by remember { mutableStateOf<List<Map<String, String>>>(emptyList()) }
     var remoteStats by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var loading by remember { mutableStateOf(false) }
+    var quickBusy by remember { mutableStateOf(false) }
+    var remoteStatus by remember { mutableStateOf<RemoteClient.RemoteStatus?>(null) }
 
     fun reload() { sites = client.loadSites() }
 
@@ -62,6 +65,8 @@ fun RemoteSitesScreen(
         scope.launch {
             loading = true
             activeId = site.id
+            // ★ v3.18.41 先拉实时状态（在线/版本/当前模型）
+            remoteStatus = client.fetchRemoteStatus(site)
             remoteStats = client.fetchStats(site).getOrDefault(emptyMap())
             remoteProviders = client.fetchProviders(site).getOrDefault(emptyList())
             remoteModels = client.fetchModels(site).getOrDefault(emptyList())
@@ -113,6 +118,56 @@ fun RemoteSitesScreen(
                         color = if (statusText.startsWith("❌")) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+
+            // ---------- ★ v3.18.41 线上状态同步到通知栏 ----------
+            item {
+                var notifyOn by remember { mutableStateOf(RemoteStatusSync.isEnabled()) }
+                var lastText by remember { mutableStateOf(RemoteStatusSync.getLastText()) }
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    localizedText("🔔 线上状态通知", "🔔 Online status notification"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    localizedText(
+                                        "开启后每分钟拉一次线上网关状态（在线/版本/当前模型），直接显示在通知栏",
+                                        "Polls your online gateway every minute and shows it in the notification bar"
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(checked = notifyOn, onCheckedChange = {
+                                notifyOn = it
+                                RemoteStatusSync.setEnabled(it)
+                                statusText = if (it) localizedText("✅ 已开启线上状态通知", "✅ Enabled")
+                                else localizedText("已关闭线上状态通知", "Disabled")
+                            })
+                        }
+                        if (notifyOn) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    RemoteStatusSync.tick()
+                                    lastText = RemoteStatusSync.getLastText()
+                                }
+                            }) {
+                                Text(localizedText("🔄 立即刷新一次", "🔄 Refresh now"))
+                            }
+                            if (lastText.isNotBlank()) {
+                                Text(
+                                    lastText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -192,8 +247,42 @@ fun RemoteSitesScreen(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (!loggedIn) {
-                                TextButton(onClick = { editing = site }) {
-                                    Text(localizedText("登录", "Sign in"))
+                                TextButton(
+                                    enabled = !quickBusy,
+                                    onClick = {
+                                        // ★ v3.18.41 一键登录：账号密码已存就直接登，不进对话框
+                                        if (site.username.isBlank() || site.password.isBlank()) {
+                                            editing = site
+                                            return@TextButton
+                                        }
+                                        scope.launch {
+                                            quickBusy = true
+                                            statusText = localizedText("⏳ 正在一键登录…", "⏳ Signing in…")
+                                            try {
+                                                val out = client.login(site)
+                                                statusText = when {
+                                                    out.ok -> localizedText("✅ 登录成功", "✅ Signed in")
+                                                    out.needTotp -> localizedText("❌ 需要两步验证码，请点「编辑」输入", "2FA required, tap Edit")
+                                                    else -> "❌ " + out.message
+                                                }
+                                                reload()
+                                                if (out.ok) loadRemote(client.getSite(site.id) ?: site)
+                                            } catch (e: Throwable) {
+                                                statusText = "❌ " + (e.message ?: e.javaClass.simpleName)
+                                            } finally {
+                                                quickBusy = false
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    if (quickBusy) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(4.dp))
+                                    }
+                                    Text(localizedText("一键登录", "Quick sign in"))
+                                }
+                                IconButton(onClick = { editing = site }) {
+                                    Icon(Icons.Default.Edit, contentDescription = localizedText("填写账号密码", "Enter credentials"))
                                 }
                             } else {
                                 TextButton(onClick = { loadRemote(site) }) {
@@ -255,6 +344,32 @@ fun RemoteSitesScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                    // ★ v3.18.41 实时状态卡（在线/版本/当前模型/运行时长）
+                    remoteStatus?.let { st ->
+                        item {
+                            Card(colors = CardDefaults.cardColors(
+                                containerColor = if (st.online) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.errorContainer
+                            )) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(st.summary(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    if (st.online) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                            Text(
+                                                localizedText("版本 ", "Version ") + st.version.ifBlank { "-" },
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                            Text(
+                                                localizedText("模型 ", "Model ") + (st.runtimeActive.ifBlank { st.activeModel }).ifBlank { "-" },
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                            Text("在途 ${st.inflightCount}", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     if (loading) {
                         item {
@@ -310,10 +425,11 @@ fun RemoteSitesScreen(
                                     }
                                     Switch(
                                         checked = enabled,
-                                        onCheckedChange = { on ->
-                                            if (id.isBlank()) return@Switch
+                                        onCheckedChange = { _ ->
+                                            if ((p["id"] ?: "").isBlank()) return@Switch
                                             scope.launch {
-                                                val r = client.toggleProvider(active, id, on)
+                                                // ★ v3.18.41 新契约：传整条服务商记录（线上 toggle 走 POST /api/providers）
+                                                val r = client.toggleProvider(active, p)
                                                 statusText = r.getOrNull()?.let { "✅ $it" }
                                                     ?: ("❌ " + (r.exceptionOrNull()?.message ?: ""))
                                                 loadRemote(active)
@@ -356,10 +472,11 @@ fun RemoteSitesScreen(
                                     }
                                     Switch(
                                         checked = enabled,
-                                        onCheckedChange = { on ->
-                                            if (modelId.isBlank()) return@Switch
+                                        onCheckedChange = { _ ->
+                                            if (modelId.isBlank() || (m["id"] ?: "").isBlank()) return@Switch
                                             scope.launch {
-                                                val r = client.toggleModel(active, providerId, modelId, on)
+                                                // ★ v3.18.41 新契约：传整条模型记录（线上用数字 id）
+                                                val r = client.toggleModel(active, m)
                                                 statusText = r.getOrNull()?.let { "✅ $it" }
                                                     ?: ("❌ " + (r.exceptionOrNull()?.message ?: ""))
                                                 loadRemote(active)
@@ -411,33 +528,46 @@ private fun RemoteSiteDialog(
         scope.launch {
             busy = true
             msg = localizedText("连接中…", "Connecting…")
-            val site = (initial ?: RemoteSite()).copy(
-                name = name.trim(),
-                baseUrl = baseUrl.trim(),
-                username = username.trim(),
-                password = password
-            )
-            val pingErr = client.ping(site)
-            if (pingErr != null) {
-                msg = "❌ $pingErr"
+            // ★ v3.18.41 全包兜底：任何异常都只显示为提示，绝不让 APP 闪退
+            try {
+                val site = (initial ?: RemoteSite()).copy(
+                    name = name.trim(),
+                    baseUrl = baseUrl.trim(),
+                    username = username.trim(),
+                    password = password
+                )
+                if (site.normalizedBase().isBlank()) {
+                    msg = "❌ " + localizedText("请填写网关地址", "Please enter gateway address")
+                    busy = false
+                    return@launch
+                }
+                val pingErr = client.ping(site)
+                if (pingErr != null) {
+                    msg = "❌ $pingErr"
+                    busy = false
+                    return@launch
+                }
+                val out = client.login(site, totp)
+                if (out.needTotp) {
+                    needTotp = true
+                    msg = localizedText("请输入两步验证码", "Enter 2FA code")
+                    busy = false
+                    return@launch
+                }
+                if (out.ok) {
+                    msg = localizedText("✅ 登录成功", "✅ Signed in")
+                    onStatus(msg)
+                    onSaved()
+                } else {
+                    msg = "❌ " + out.message
+                }
+            } catch (e: Throwable) {
+                msg = "❌ " + localizedText("登录异常：", "Login error: ") +
+                    (e.message ?: e.javaClass.simpleName)
+                msg = msg.replace("\"", "'").replace("\n", " ")
+            } finally {
                 busy = false
-                return@launch
             }
-            val out = client.login(site, totp)
-            if (out.needTotp) {
-                needTotp = true
-                msg = localizedText("请输入两步验证码", "Enter 2FA code")
-                busy = false
-                return@launch
-            }
-            if (out.ok) {
-                msg = localizedText("✅ 登录成功", "✅ Signed in")
-                onStatus(msg)
-                onSaved()
-            } else {
-                msg = "❌ " + out.message
-            }
-            busy = false
         }
     }
 

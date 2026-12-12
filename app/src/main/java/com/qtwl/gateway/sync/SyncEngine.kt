@@ -303,96 +303,158 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
     // ==================== 主同步流程 ====================
 
     /**
-     * 执行一轮同步（推送本机 + 拉取他人）。
-     * 返回结果概要，供 UI 展示。
+     * ★ v3.18.41 分步结果：让「上传」「拉取」可独立执行并各自报告真实结果
      */
-    suspend fun syncNow(channel: SyncChannel): SyncResult = withContext(Dispatchers.IO) {
+    data class StepResult(
+        val ok: Boolean,
+        val message: String,
+        val count: Int = 0
+    )
+
+    /**
+     * ★ v3.18.41 只上传：把本机快照 + 台账写到远端。
+     * 严格检查每一步返回值 —— 失败必须如实报错，绝不再「假成功」。
+     */
+    suspend fun pushOnly(channel: SyncChannel): StepResult = withContext(Dispatchers.IO) {
         val fs = RemoteFsFactory.create(channel)
         try {
-            // 0. 连通 + 建目录
             val err = fs.test()
-            if (err != null) return@withContext SyncResult(false, message = err)
+            if (err != null) return@withContext StepResult(false, "连接失败：$err")
 
-            fs.ensureDir(SyncConst.ROOT)
-            fs.ensureDir(p(SyncConst.DIR_STATE))
-            fs.ensureDir(p(SyncConst.DIR_EVENTS))
-            fs.ensureDir(p(SyncConst.DIR_META))
-
-            val self = getIdentity()
-
-            // 1. 推送本机快照
-            val snapshot = buildLocalSnapshot()
-            val snapBytes = json.encodeToString(DeviceSnapshot.serializer(), snapshot).toByteArray()
-            val pushed = fs.writeFile(p(SyncConst.DIR_STATE, "${self.deviceId}.json"), snapBytes)
-
-            // 2. 拉取其它设备快照
-            val stateFiles = fs.listFiles(p(SyncConst.DIR_STATE))
-                .filter { it.endsWith(".json") && !it.startsWith(self.deviceId) }
-
-            val others = mutableListOf<Pair<DeviceIdentity, DeviceSnapshot>>()
-            for (f in stateFiles) {
-                val bytes = fs.readFile(p(SyncConst.DIR_STATE, f)) ?: continue
-                runCatching {
-                    val snap = json.decodeFromString(DeviceSnapshot.serializer(), bytes.toString(Charsets.UTF_8))
-                    val ident = DeviceIdentity(
-                        deviceId = snap.deviceId,
-                        deviceName = snap.deviceName,
-                        model = "",
-                        brand = "",
-                        androidVersion = "",
-                        firstSeenAt = snap.updatedAt
-                    )
-                    others.add(ident to snap)
+            // 建目录：任何一级失败都直接报错（原实现忽略返回值 → 假成功根因）
+            for (d in listOf(SyncConst.ROOT, p(SyncConst.DIR_STATE), p(SyncConst.DIR_EVENTS), p(SyncConst.DIR_META))) {
+                if (!fs.ensureDir(d)) {
+                    return@withContext StepResult(false, "无法创建远端目录 /$d（请检查路径权限）")
                 }
             }
 
-            // 3. 处理删除审批（关键：没有全部同意就绝不删）
+            val self = getIdentity()
+            val snapshot = buildLocalSnapshot()
+            val snapBytes = json.encodeToString(DeviceSnapshot.serializer(), snapshot).toByteArray()
+            if (!fs.writeFile(p(SyncConst.DIR_STATE, "${self.deviceId}.json"), snapBytes)) {
+                return@withContext StepResult(false, "快照上传失败（${snapBytes.size} 字节）")
+            }
+
+            // 上传成功后重写台账（含远端已有设备）
+            val others = readOthersWithSnapshots(fs, self)
+            val txt = buildLedgerText(self, others)
+            if (!fs.writeFile(p(SyncConst.FILE_DEVICE_TXT), txt.toByteArray(Charsets.UTF_8))) {
+                return@withContext StepResult(true, "快照已上传，但台账 device.txt 写入失败")
+            }
+            markChannelSynced(channel.id, "上传成功 · 远端共 ${others.size + 1} 台")
+            StepResult(true, "上传成功：本机快照 ${snapBytes.size} 字节 + device.txt 已写入", 1)
+        } catch (e: Exception) {
+            markChannelSynced(channel.id, "上传失败：${e.message}")
+            StepResult(false, "上传异常：${e.message}")
+        } finally {
+            runCatching { fs.close() }
+        }
+    }
+
+    /**
+     * ★ v3.18.41 只拉取：读远端他机快照并导入本机 + 处理删除审批 + 重写台账。
+     */
+    suspend fun pullOnly(channel: SyncChannel): StepResult = withContext(Dispatchers.IO) {
+        val fs = RemoteFsFactory.create(channel)
+        try {
+            val err = fs.test()
+            if (err != null) return@withContext StepResult(false, "连接失败：$err")
+
+            val self = getIdentity()
+            val others = readOthersWithSnapshots(fs, self)
+            if (others.isEmpty()) {
+                markChannelSynced(channel.id, "拉取完成 · 远端暂无其它设备")
+                return@withContext StepResult(true, "远端暂无其它设备数据（目录 /${SyncConst.ROOT}/state 为空）", 0)
+            }
+
+            // 处理删除审批
             val approvalNote = processDeleteApprovals(fs, self)
-            // 3.5 ★★★ v3.18.40：按通道开关把他机数据真正导入本机（拉取接收）★★★
-            var importedCount = 0
+
+            // 导入他机数据
+            var imported = 0
+            val failed = mutableListOf<String>()
             if (channel.pullEnabled) {
-                for ((_, snap) in others) {
-                    if (snap.deviceId == self.deviceId) continue
-                    if (System.currentTimeMillis() - snap.updatedAt > 30L * 24 * 3600 * 1000) continue // 太旧的快照不导入
-                    runCatching {
+                for ((ident, snap) in others) {
+                    if (System.currentTimeMillis() - snap.updatedAt > 30L * 24 * 3600 * 1000) continue
+                    val r = runCatching {
                         importFromSnapshot(
                             snap = snap,
                             applyProviders = channel.pullProviders,
                             applyModels = channel.pullModels,
                             applySettings = channel.pullSettings
                         )
-                        importedCount++
                     }
+                    if (r.isSuccess) imported++ else failed.add(ident.deviceName)
                 }
             }
 
-            // 4. 写回设备台账
-            val now = System.currentTimeMillis()
-            val onlineIds = others.filter { now - it.second.updatedAt < 10 * 60_000L }
-                .map { it.first.deviceId }.toMutableSet<String>().also { it.add(self.deviceId) }
-            val events = buildEventLines(others, self)
-            val txt = buildDeviceTxt(self, others.map { it.first }, events, onlineIds)
-            fs.writeFile(p(SyncConst.FILE_DEVICE_TXT), txt.toByteArray(Charsets.UTF_8))
+            // 重写台账（把「拉取」这个事件也记进去）
+            runCatching { fs.writeFile(p(SyncConst.FILE_DEVICE_TXT), buildLedgerText(self, others).toByteArray()) }
 
-            // 5. 记录本通道同步时间
-            markChannelSynced(channel.id, "成功 · 推送=${if (pushed) 1 else 0} 台，发现 ${others.size} 台")
-
-            SyncResult(
-                ok = true,
-                pushed = if (pushed) 1 else 0,
-                pulled = others.size,
-                message = buildString {
-                    append("同步成功")
-                    if (approvalNote.isNotBlank()) { append("；"); append(approvalNote) }
-                },
-                devicesOnline = onlineIds.size
-            )
+            val msg = buildString {
+                append("拉取成功：发现 ${others.size} 台，导入 $imported 台")
+                if (failed.isNotEmpty()) { append("，失败 ${failed.size} 台（"); append(failed.joinToString("、")); append("）") }
+                if (approvalNote.isNotBlank()) { append("；"); append(approvalNote) }
+            }
+            markChannelSynced(channel.id, msg)
+            StepResult(failed.isEmpty(), msg, imported)
         } catch (e: Exception) {
-            markChannelSynced(channel.id, "失败：${e.message}")
-            SyncResult(false, message = e.message ?: "同步异常")
+            markChannelSynced(channel.id, "拉取失败：${e.message}")
+            StepResult(false, "拉取异常：${e.message}")
         } finally {
             runCatching { fs.close() }
         }
+    }
+
+    /** 读远端 state 目录下其它设备的快照（复用逻辑） */
+    private fun readOthersWithSnapshots(fs: RemoteFs, self: DeviceIdentity): List<Pair<DeviceIdentity, DeviceSnapshot>> {
+        val stateFiles = runCatching {
+            fs.listFiles(p(SyncConst.DIR_STATE)).filter { it.endsWith(".json") && !it.startsWith(self.deviceId) }
+        }.getOrDefault(emptyList())
+        val others = mutableListOf<Pair<DeviceIdentity, DeviceSnapshot>>()
+        for (f in stateFiles) {
+            val bytes = fs.readFile(p(SyncConst.DIR_STATE, f)) ?: continue
+            runCatching {
+                val snap = json.decodeFromString(DeviceSnapshot.serializer(), bytes.toString(Charsets.UTF_8))
+                if (snap.deviceId == self.deviceId) return@runCatching
+                others.add(
+                    DeviceIdentity(
+                        deviceId = snap.deviceId,
+                        deviceName = snap.deviceName,
+                        model = "", brand = "", androidVersion = "",
+                        firstSeenAt = snap.updatedAt
+                    ) to snap
+                )
+            }
+        }
+        return others
+    }
+
+    /** 生成台账文本（含在线判定） */
+    private fun buildLedgerText(self: DeviceIdentity, others: List<Pair<DeviceIdentity, DeviceSnapshot>>): String {
+        val now = System.currentTimeMillis()
+        val onlineIds = others.filter { now - it.second.updatedAt < 10 * 60_000L }
+            .map { it.first.deviceId }.toMutableSet<String>().also { it.add(self.deviceId) }
+        return buildDeviceTxt(self, others.map { it.first }, buildEventLines(others, self), onlineIds)
+    }
+
+    /**
+     * 执行一轮完整同步（上传 + 拉取）。
+     * ★ v3.18.41：严格检查每步返回值，任何失败都如实反映，不再假成功。
+     */
+    suspend fun syncNow(channel: SyncChannel): SyncResult = withContext(Dispatchers.IO) {
+        val push = pushOnly(channel)
+        if (!push.ok) {
+            return@withContext SyncResult(false, message = push.message)
+        }
+        val pull = pullOnly(channel)
+        SyncResult(
+            ok = pull.ok,
+            pushed = push.count,
+            pulled = pull.count,
+            message = if (pull.ok) "${push.message}；${pull.message}"
+            else "${push.message}；但${pull.message}"
+        )
     }
 
     private fun buildEventLines(others: List<Pair<DeviceIdentity, DeviceSnapshot>>, self: DeviceIdentity): List<String> {

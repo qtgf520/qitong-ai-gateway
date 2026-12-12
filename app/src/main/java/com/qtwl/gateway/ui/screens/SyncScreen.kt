@@ -90,27 +90,33 @@ fun SyncScreen(
                             scope.launch {
                                 busy = true
                                 statusText = localizedText("同步中…", "Syncing…")
-                                var okCount = 0
-                                var failMsg = ""
-                                var deviceTotal = 0
-                                for (ch in channels.filter { it.enabled }) {
-                                    val r = engine.syncNow(ch)
-                                    if (r.ok) {
-                                        okCount++
-                                        deviceTotal = maxOf(deviceTotal, r.devicesOnline)
-                                    } else {
-                                        failMsg = r.message
+                                // ★ v3.18.41 兜底：真报错也要显示出来，不许闪退
+                                try {
+                                    var okCount = 0
+                                    var failMsg = ""
+                                    var deviceTotal = 0
+                                    for (ch in channels.filter { it.enabled }) {
+                                        val r = engine.syncNow(ch)
+                                        if (r.ok) {
+                                            okCount++
+                                            deviceTotal = maxOf(deviceTotal, r.devicesOnline)
+                                        } else {
+                                            failMsg = r.message
+                                        }
                                     }
+                                    reload()
+                                    statusText = if (okCount > 0)
+                                        localizedText("✅ $okCount 条通道同步完成，在线设备 $deviceTotal 台", "✅ $okCount channel(s) synced, $deviceTotal device(s) online")
+                                    else
+                                        localizedText("❌ 同步失败：$failMsg", "❌ Sync failed: $failMsg")
+                                    // 同步后刷新待审批
+                                    val ch = channels.firstOrNull { it.enabled }
+                                    if (ch != null) pendingDeletes = engine.loadPendingForMe(ch)
+                                } catch (e: Throwable) {
+                                    statusText = "❌ " + (e.message ?: e.javaClass.simpleName)
+                                } finally {
+                                    busy = false
                                 }
-                                reload()
-                                statusText = if (okCount > 0)
-                                    localizedText("✅ $okCount 条通道同步完成，在线设备 $deviceTotal 台", "✅ $okCount channel(s) synced, $deviceTotal device(s) online")
-                                else
-                                    localizedText("❌ 同步失败：$failMsg", "❌ Sync failed: $failMsg")
-                                // 同步后刷新待审批
-                                val ch = channels.firstOrNull { it.enabled }
-                                if (ch != null) pendingDeletes = engine.loadPendingForMe(ch)
-                                busy = false
                             }
                         }
                     ) {
@@ -339,6 +345,96 @@ fun SyncScreen(
                                         }
                                     }
                                 ) { Text(localizedText("拒绝（保留数据）", "Reject (keep data)")) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---------- ★ v3.18.41 独立「上传」「拉取」按钮（用户明确要求：上传下载都要有点击按钮）----------
+            if (channels.any { it.enabled }) {
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                localizedText("📤 手动上传 / 📥 手动拉取", "📤 Upload / 📥 Pull"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                localizedText(
+                                    "上传 = 把本机数据写到远端目录；拉取 = 把远端其它设备的数据读进本机。两者独立，可单独点。",
+                                    "Upload = push this device's data to remote. Pull = read other devices' data into this device."
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    enabled = !busy,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            statusText = localizedText("⏳ 正在上传…", "⏳ Uploading…")
+                                            try {
+                                                val n = channels.filter { it.enabled }
+                                                val msgs = mutableListOf<String>()
+                                                var okAll = true
+                                                for (ch in n) {
+                                                    val r = engine.pushOnly(ch)
+                                                    if (!r.ok) okAll = false
+                                                    msgs.add("${ch.name.ifBlank { ch.protocol }}: ${r.message}")
+                                                }
+                                                statusText = (if (okAll) "✅ " else "❌ ") + msgs.joinToString("；")
+                                                reload()
+                                            } catch (e: Throwable) {
+                                                statusText = "❌ " + (e.message ?: e.javaClass.simpleName)
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(localizedText("上传", "Upload"))
+                                }
+                                Button(
+                                    enabled = !busy,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            statusText = localizedText("⏳ 正在拉取…", "⏳ Pulling…")
+                                            try {
+                                                val n = channels.filter { it.enabled }
+                                                val msgs = mutableListOf<String>()
+                                                var okAll = true
+                                                var importedTotal = 0
+                                                for (ch in n) {
+                                                    val r = engine.pullOnly(ch)
+                                                    if (!r.ok) okAll = false
+                                                    importedTotal += r.count
+                                                    msgs.add("${ch.name.ifBlank { ch.protocol }}: ${r.message}")
+                                                }
+                                                statusText = (if (okAll) "✅ " else "❌ ") + msgs.joinToString("；")
+                                                // 拉取后刷新待审批与站点
+                                                val ch = channels.firstOrNull { it.enabled }
+                                                if (ch != null) pendingDeletes = engine.loadPendingForMe(ch)
+                                                reload()
+                                            } catch (e: Throwable) {
+                                                statusText = "❌ " + (e.message ?: e.javaClass.simpleName)
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(localizedText("拉取", "Pull"))
+                                }
                             }
                         }
                     }

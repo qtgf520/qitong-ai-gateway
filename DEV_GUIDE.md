@@ -409,6 +409,9 @@ echo "terminal-ok"
 | v3.18.40 | **嵌套 data class 调外部类的「成员扩展函数」→ "Outer class of non-inner class cannot be used as receiver"** | 在类内写 `private fun String.xxx()` 成员扩展，被嵌套 `data class Resp` 调用，Kotlin 不允许非 inner 嵌套类拿外部类当接收者 | 工具函数写成**顶层函数**或顶层对象的函数，不要写成类的成员扩展；跨嵌套类型共用时尤其如此 |
 | v3.18.40 | **`apply_file` 无法覆盖已存在文件**（写入失败/内容残缺） | 工具语义是「创建」而非「覆盖」 | 整文件重写先 `rm` 再 `create_file`；或改用 `edit_file` 精确替换。重写后回读关键行确认 |
 | v3.18.40 | **大批量新建文件后出现乱码/错字**（如 `toMutableSet<龄String>()`、`}` 写成 `}}`） | 长文本一次性写入的字符级输入失误 | ① 每写完大文件 `grep -n` 抽查关键声明行；② 编辑工具的 diff 必须逐行核对，尤其括号数；③ 改完立刻编译 |
+| v3.18.41 | **远程 Docker 登录一成功 APP 就闪退** | `@Serializable` 数据类漏写注解：`RemoteSite` 有 `@Serializable` 但登录走 `upsertSite()` → `json.encodeToString(list)` 时运行时抛 `SerializationException`，协程未捕获 → 进程崩 | ① **凡是要被 `json.encodeToString` 的数据类，类型声明上一行必须有 `@Serializable`**，编译期不报错但运行时必崩；② 序列化落盘一律 `runCatching` 包裹；③ Compose 里所有 `scope.launch{}` 涉及 IO/序列化的，统一 `try/catch(Throwable)/finally`，`busy` 在 finally 复位 |
+| v3.18.41 | **远程同步提示「提交成功」但远端目录始终是空的（假成功）** | `syncNow()` 丢弃了 `fs.ensureDir()` / `fs.writeFile()` 的 `Boolean` 返回值，建目录与写文件失败都继续往下走，最后无条件 `SyncResult(ok=true)` | **凡返回 Boolean 的 IO 操作必须逐个判 `if (!x) return 失败`**；把「上传」「拉取」拆成独立方法各自报真实结果（含字节数），禁止最后统一写死 ok=true |
+| v3.18.41 | **远程服务商/模型开关点了没反应** | 按想象写了不存在的接口：`/api/providers/{id}/toggle`（线上无此端点）、`/api/models/toggle` 传 `providerId+modelId`（线上只认数字 `id`）、`/api/models/sync/{providerId}`（真实为 `/api/providers/{id}/sync`） | **调线上接口前必须去 Docker 源码（docker-qitong-111/src/main/kotlin/.../Main.kt）grep 真实路由**，确认路径 + body 字段名；服务商开关要走 `POST /api/providers` 提交完整字段（只改 isEnabled），否则会把 name/baseUrl 写空 |
 
 ### 10.5 版本 / 发布 / Git
 
