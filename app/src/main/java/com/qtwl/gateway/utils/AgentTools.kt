@@ -1,5 +1,6 @@
 package com.qtwl.gateway.utils
 
+import android.os.Build
 import com.qtwl.gateway.agent.AgentGuard
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -7,6 +8,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.IOException
+import kotlin.concurrent.thread
 
 /**
  * Agent 工具层
@@ -520,13 +523,35 @@ object AgentTools {
             val pb = ProcessBuilder("/system/bin/sh", "-c", cmd)
                 .directory(root)
                 .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.to(logFile))
-                .redirectInput(ProcessBuilder.Redirect.INHERIT)
-            val p = pb.start()
+            val p = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                pb.redirectOutput(logFile).redirectInput(ProcessBuilder.Redirect.INHERIT).start()
+            } else {
+                // Android 7 没有重定向 API。启动前先确认日志可写，并持续排空合并输出。
+                val log = logFile.outputStream()
+                val process = try {
+                    pb.start()
+                } catch (error: Exception) {
+                    log.close()
+                    throw error
+                }
+                try {
+                    process.outputStream.close()
+                } catch (_: IOException) {
+                    // 进程可能已经退出
+                }
+                thread(isDaemon = true, name = "background-log") {
+                    try {
+                        log.use { output -> process.inputStream.use { it.copyTo(output) } }
+                    } catch (_: IOException) {
+                        // 进程退出或日志文件不可用
+                    }
+                }
+                process
+            }
 
             // 不等待：给 600ms 观察期，能立刻判断「起得来」还是「秒退」
             Thread.sleep(600)
-            if (p.isAlive) {
+            if (p.isRunningCompat()) {
                 "已在后台启动\n" +
                         "日志：${logFile.absolutePath}\n" +
                         "如需查看：read_file {\"path\":\"${logFile.absolutePath}\"}\n" +

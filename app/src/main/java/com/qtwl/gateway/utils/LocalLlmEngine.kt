@@ -103,7 +103,7 @@ object LocalLlmEngine {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    val isReady: Boolean get() = process?.isAlive == true
+    val isReady: Boolean get() = process?.isRunningCompat() == true
     fun loadedId(): String = loadedModelId
     fun currentContextTokens(): Int = activeCtx
 
@@ -174,7 +174,7 @@ object LocalLlmEngine {
         spec: LocalModelManager.LocalModelSpec,
         maxTokens: Int = spec.recommendedTokens
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (loadedModelId == spec.id && process?.isAlive == true) {
+        if (loadedModelId == spec.id && process?.isRunningCompat() == true) {
             _state.value = _state.value.copy(loading = false, ready = true)
             return@withContext Result.success(Unit)
         }
@@ -496,7 +496,7 @@ object LocalLlmEngine {
     private fun waitForServer(p: Process, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (!p.isAlive) {
+            if (!p.isRunningCompat()) {
                 if (lastLog.isEmpty()) lastLog = "进程已退出（退出码 ${p.exitValue()}）"
                 return false
             }
@@ -528,7 +528,7 @@ object LocalLlmEngine {
         maxNewTokens: Int = 0,
         onDelta: ((String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
-        if (process?.isAlive != true) throw IllegalStateException("本地模型未加载")
+        if (process?.isRunningCompat() != true) throw IllegalStateException("本地模型未加载")
 
         // n_predict 不再固定 512，按剩余上下文动态给出
         val remain = if (activeCtx > 0) activeCtx - estimateTokens(prompt) - 64 else 1024
@@ -636,13 +636,13 @@ object LocalLlmEngine {
 
         try {
             p.destroy()
-            if (!p.waitFor(3, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                p.waitFor(3, TimeUnit.SECONDS)
+            if (!p.waitForCompat(3, TimeUnit.SECONDS)) {
+                p.destroyForciblyCompat()
+                p.waitForCompat(3, TimeUnit.SECONDS)
             }
         } catch (_: Throwable) {
             try {
-                p.destroyForcibly()
+                p.destroyForciblyCompat()
             } catch (_: Throwable) {
             }
         }

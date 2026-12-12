@@ -1,5 +1,7 @@
 package com.qtwl.gateway.coagent
 
+import com.qtwl.gateway.utils.destroyForciblyCompat
+import com.qtwl.gateway.utils.isRunningCompat
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -45,7 +47,7 @@ object Shell {
         var failReason: String? = null
         var channel: String = ""
         @Volatile var cwd: String = "/"
-        fun alive(): Boolean = proc?.isAlive == true
+        fun alive(): Boolean = proc?.isRunningCompat() == true
     }
 
     private val sessions = java.util.Collections.synchronizedMap(HashMap<User, Session>())
@@ -236,7 +238,7 @@ object Shell {
     private fun stopSession(s: Session) {
         runCatching { s.stdin?.close() }
         runCatching { s.stdout?.close() }
-        runCatching { s.proc?.destroyForcibly() }
+        runCatching { s.proc?.destroyForciblyCompat() }
         s.proc = null
         s.stdin = null
         s.stdout = null
