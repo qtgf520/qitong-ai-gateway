@@ -91,11 +91,17 @@ class GatewayApplication : Application() {
 
     companion object {
         const val CHANNEL_ID = "gateway_service_channel"
-
         @Volatile
         private var instance: GatewayApplication? = null
-
         fun getInstance(): GatewayApplication =
             instance ?: throw IllegalStateException("GatewayApplication not initialized")
+
+        /**
+         * ★ v3.18.46 长按图标快捷方式的一次性跳转意图。
+         * 取值："sync"（多设备同步页）/ "stop"（退出网关）/ ""（无）。
+         * 由 MainActivity 在 onCreate/onNewIntent 写入，MainScreen 消费后清零。
+         */
+        @Volatile
+        var pendingGoto: String = ""
     }
 }

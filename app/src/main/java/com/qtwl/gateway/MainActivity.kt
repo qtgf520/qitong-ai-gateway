@@ -38,6 +38,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // ★ v3.18.46 长按图标快捷方式：把 goto 意图交给 MainScreen 消费
+        intent?.getStringExtra("goto")?.takeIf { it.isNotBlank() }?.let {
+            com.qtwl.gateway.GatewayApplication.pendingGoto = it
+        }
+
         // ★ 载入主题配置（风格 + 明暗）
         //   只在「进程首次创建」时读 SP。
         //   原因：Activity 会因旋转屏幕、切换深色模式、分屏等重建，

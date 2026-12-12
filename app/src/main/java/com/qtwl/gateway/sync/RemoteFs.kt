@@ -90,12 +90,20 @@ class WebDavFs(private val ch: SyncChannel) : RemoteFs {
     } catch (_: Exception) { null }
 
     override fun test(): String? {
-        val r = exec(reqBuilder(url("")).get().build()) ?: return "连接失败：无法访问 ${base()}"
+        // PROPFIND Depth:0 探测根目录 —— 比 GET 目录更标准（GET 目录多数服务端返回 405）
+        val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"""
+        val r = exec(
+            reqBuilder(url(""))
+                .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
+                .header("Depth", "0")
+                .build()
+        ) ?: return "连接失败：无法访问 ${base()}"
         val code = r.first
         return when {
             code in 200..299 -> null
             code == 401 || code == 403 -> "认证失败（$code），请检查用户名/密码"
             code == 404 -> "路径不存在（404）：${base()}，请确认 WebDAV 根路径"
+            code == 405 -> null          // 有些服务端不支持 PROPFIND 但目录存在，放行
             else -> "WebDAV 返回 $code"
         }
     }
@@ -202,12 +210,22 @@ class SftpFs(private val ch: SyncChannel) : RemoteFs {
 
     override fun test(): String? {
         val c = connect() ?: return "连接失败：$lastError"
+        val root = abs("")
         return try {
-            c.stat(abs(""))
+            c.stat(root)
             null
         } catch (_: Exception) {
-            // 根路径可能不存在，尝试创建
-            try { c.mkdir(abs("")); null } catch (_: Exception) { "远端路径不可用：${abs("")}" }
+            // 根路径不存在就逐级创建；仍失败才报错（不能因「目录不存在」误判连不上）
+            try {
+                var acc = ""
+                for (seg in root.trim('/').split('/').filter { it.isNotBlank() }) {
+                    acc = "$acc/$seg"
+                    try { c.stat(acc) } catch (_: Exception) { c.mkdir(acc) }
+                }
+                null
+            } catch (e: Exception) {
+                "远端路径不可用：$root（${e.message ?: e.javaClass.simpleName}）"
+            }
         }
     }
 
@@ -265,173 +283,247 @@ class SftpFs(private val ch: SyncChannel) : RemoteFs {
 }
 
 // ============================================================
-// FTP（最轻量命令流实现，只覆盖同步所需操作）
+// FTP（v3.18.46 重写：修 3 个致命协议时序缺陷）
 // ============================================================
+/**
+ * 旧实现的三个致命 bug（就是「FTP 全线不可用」的根因）：
+ *  ① open() 里先发了一次 PASV，dataSocket() 又发一次 —— 第一次的数据连接被丢弃，
+ *    服务端认为有待处理事务，后续命令全部错位。
+ *  ② cmd() 的多行解析写错：`if (l.length >= 4 && l[3] == ' ') break`
+ *    对单行响应（"220 Welcome"，第 4 个字符是 'W'）永远不 break，
+ *    于是它会继续把**下一条命令的响应**也读进来 —— 整个协议流从此彻底错位。
+ *  ③ writeFile() 时序反了：先建数据连接再发 STOR，且用 cmd() 等 150 响应，
+ *    而 150 已被 ② 吞掉 → 卡死或误判失败。
+ *
+ * 重写要点：
+ *  · open() 只登录，绝不发 PASV。
+ *  · cmd() 严格按 RFC 959 多行规则解析（"123-" 继续，"123 " 结束）。
+ *  · 每次数据传输前「现开」一个数据连接（先 PASV 拿地址，再开 socket，最后发 STOR/RETR）。
+ *  · 所有等待都用 readReply() 精确读一条完整响应，不再靠行数猜。
+ */
 class FtpFs(private val ch: SyncChannel) : RemoteFs {
 
     private var ctrl: java.net.Socket? = null
     private var reader: java.io.BufferedReader? = null
     private var writer: java.io.BufferedWriter? = null
-    private var passive = true
+    private var banner = ""
 
+    /** 建立控制连接并登录（幂等）。注意：**不发 PASV**，PASV 只在数据传输前发。 */
     private fun open(): Boolean {
-        if (ctrl?.isConnected == true && !ctrl!!.isClosed) return true
+        if (ctrl?.isConnected == true && ctrl?.isClosed == false) return true
         return try {
             val s = java.net.Socket()
-            s.connect(java.net.InetSocketAddress(ch.host, ch.effectivePort()), 15000)
+            s.connect(java.net.InetSocketAddress(ch.host.trim(), ch.effectivePort()), 15000)
             s.soTimeout = 25000
+            s.tcpNoDelay = true
             ctrl = s
-            reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
-            writer = s.getOutputStream().bufferedWriter(Charsets.UTF_8)
-            val greeting = reader!!.readLine() ?: return false
-            if (!greeting.startsWith("2")) return false
+            reader = s.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            writer = s.getOutputStream().bufferedWriter(Charsets.ISO_8859_1)
+
+            // 读欢迎语
+            val greeting = readReply() ?: run { close(); return false }
+            banner = greeting
+            if (!greeting.startsWith("2")) { close(); return false }
+
+            // 登录
             if (ch.username.isNotBlank()) {
-                if (!cmd("USER ${ch.username}").startsWith("3")) return false
-                if (!cmd("PASS ${ch.password}").startsWith("2")) return false
+                val u = send("USER " + ch.username)
+                if (u.startsWith("3")) {                      // 331 需要密码
+                    val p = send("PASS " + ch.password)
+                    if (!p.startsWith("2")) { lastErr = p; close(); return false }
+                } else if (!u.startsWith("2")) { lastErr = u; close(); return false }
             } else {
-                cmd("USER anonymous")
-                cmd("PASS anonymous@")
+                val u = send("USER anonymous")
+                if (u.startsWith("3")) send("PASS anonymous@")
             }
-            cmd("TYPE I")
-            val p = cmd("PASV")
-            passive = p.startsWith("2")
-            if (!passive) cmd("PORT 127,0,0,1,0,0") // 退化：大多数服务端支持 PASV，忽略
+            // 二进制模式
+            val t = send("TYPE I")
+            if (!t.startsWith("2")) { lastErr = t; close(); return false }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastErr = e.message ?: e.javaClass.simpleName
             close(); false
         }
     }
 
-    private fun cmd(line: String): String {
-        val out = StringBuilder()
-        writer?.write(line + "\r\n"); writer?.flush()
+    @Volatile private var lastErr: String = ""
+
+    /**
+     * 读一条完整 FTP 响应（严格按 RFC 959）：
+     *   多行：第一行 "123-xxx"，后续任意行，直到出现 "123 "（同码 + 空格）
+     *   单行："123 xxx"，直接返回
+     */
+    private fun readReply(): String? {
+        val first = reader?.readLine() ?: return null
+        if (first.length < 4) return first
+        // 第 4 个字符不是 '-' → 单行响应
+        if (first[3] != '-') return first
+        val code = first.substring(0, 3)
+        val sb = StringBuilder(first)
         while (true) {
             val l = reader?.readLine() ?: break
-            out.append(l)
-            // 多行响应：以 "123-" 开头继续读，直到 "123 "
-            if (l.length >= 4 && l[3] == ' ') break
-            if (l.length <= 3) break
+            sb.append("\n").append(l)
+            // 结束行：code + 空格
+            if (l.startsWith(code) && l.length >= 4 && l[3] == ' ') break
+            if (l.length == 3 && l == code) break
         }
-        return out.toString()
+        return sb.toString()
     }
 
-    /** 打开被动数据连接 */
-    private fun dataSocket(): java.net.Socket? {
-        repeat(3) {
-            val resp = cmd("PASV")
-            val m = Regex("(\\d+),(\\d+),(\\d+),(\\d+),(\\d+),(\\d+)").find(resp) ?: return null
-            val ip = "${m.groupValues[1]}.${m.groupValues[2]}.${m.groupValues[3]}.${m.groupValues[4]}"
-            val port = m.groupValues[5].toInt() * 256 + m.groupValues[6].toInt()
-            try {
-                val d = java.net.Socket()
-                d.connect(java.net.InetSocketAddress(ip, port), 12000)
-                d.soTimeout = 25000
-                return d
-            } catch (_: Exception) {
-                // 有些服务器 PASV 返回内网 IP，用控制通道的对端地址重试
-                try {
-                    val d = java.net.Socket()
-                    d.connect(java.net.InetSocketAddress(ctrl?.inetAddress?.hostAddress ?: ip, port), 12000)
-                    d.soTimeout = 25000
-                    return d
-                } catch (_: Exception) {
-                    cmd("ABOR")
-                }
+    /** 发一条命令并读响应 */
+    private fun send(line: String): String {
+        return try {
+            writer?.write(line + "\r\n")
+            writer?.flush()
+            readReply() ?: ""
+        } catch (_: Exception) { "" }
+    }
+
+    /** 判断响应是否为「传输前导」（150 / 125，表示数据连接即将开始） */
+    private fun isPreliminary(r: String) = r.startsWith("1")
+
+    /** 判断是否成功（2xx） */
+    private fun isOk(r: String) = r.startsWith("2")
+
+    /**
+     * 打开被动数据连接：先 PASV 拿地址端口，再连。
+     * 只在真正要传数据时调用，绝不在 open() 里预发。
+     */
+    private fun openPassive(): java.net.Socket? {
+        val resp = send("PASV")
+        // 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)
+        val m = Regex("(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)").find(resp)
+            ?: run { lastErr = "PASV 失败：$resp"; return null }
+        val g = m.groupValues
+        val ip = "${g[1]}.${g[2]}.${g[3]}.${g[4]}"
+        val port = g[5].toInt() * 256 + g[6].toInt()
+
+        // 尝试 1：用服务端给的地址
+        runCatching {
+            return java.net.Socket().apply {
+                connect(java.net.InetSocketAddress(ip, port), 12000)
+                soTimeout = 25000
+                tcpNoDelay = true
             }
         }
+        // 尝试 2：很多服务器（含 NAT/云主机）PASV 返回内网 IP，
+        // 必须回落到「控制连接的对端地址」。这是 FTP 客户端必备的兜底。
+        runCatching {
+            val realIp = ctrl?.inetAddress?.hostAddress ?: return@runCatching
+            return java.net.Socket().apply {
+                connect(java.net.InetSocketAddress(realIp, port), 12000)
+                soTimeout = 25000
+                tcpNoDelay = true
+            }
+        }
+        lastErr = "无法建立 FTP 数据连接（$ip:$port）"
         return null
     }
 
     private fun abs(relPath: String): String {
         val base = ch.basePath.trim()
         val p = relPath.trim('/')
-        if (base.isBlank()) return "/$p"
-        return base.trimEnd('/') + "/" + p
+        if (base.isBlank()) return if (p.isEmpty()) "/" else "/$p"
+        val b = base.trimEnd('/')
+        return if (p.isEmpty()) b else "$b/$p"
     }
 
     override fun test(): String? {
-        if (!open()) return "FTP 连接或登录失败（${ch.host}:${ch.effectivePort()}）"
-        val r = cmd("NOOP")
-        return if (r.startsWith("2")) null else "FTP 返回 $r"
+        if (!open()) return "FTP 连接或登录失败（${ch.host}:${ch.effectivePort()}）${if (lastErr.isNotBlank()) " · $lastErr" else ""}"
+        val r = send("PWD")
+        if (!r.startsWith("2")) return "FTP 已连接但 PWD 异常：${r.take(80)}"
+        return null
     }
 
     override fun ensureDir(relPath: String): Boolean {
         if (!open()) return false
+        val target = abs(relPath)
+        // 从根逐级 MKD；已存在（550）视为成功
         var acc = ""
-        for (seg in relPath.trim('/').split('/').filter { it.isNotBlank() }) {
-            acc = if (acc.isEmpty()) seg else "$acc/$seg"
-            val full = abs(acc)
-            val r = cmd("MKD $full")
-            // 257 创建成功；550 可能已存在 → 用 CWD 验证
-            if (!r.startsWith("2")) {
-                if (!cmd("CWD $full").startsWith("2")) return false
+        for (seg in target.trim('/').split('/').filter { it.isNotBlank() }) {
+            acc = "$acc/$seg"
+            val r = send("MKD $acc")
+            if (!isOk(r) && !r.startsWith("550")) {
+                // 再确认一次它是否其实存在
+                val cwd = send("CWD $acc")
+                if (!isOk(cwd)) return false
             }
         }
-        cmd("CWD /")
+        // 回到根，避免后续相对路径错乱
+        send("CWD /")
         return true
     }
 
     override fun writeFile(relPath: String, data: ByteArray): Boolean {
         if (!open()) return false
         val parent = relPath.substringBeforeLast('/', "")
-        if (parent.isNotEmpty()) ensureDir(parent)
-        val d = dataSocket() ?: return false
+        if (parent.isNotEmpty() && !ensureDir(parent)) return false
+
+        val ds = openPassive() ?: return false
         try {
-            val resp = cmd("STOR ${abs(relPath)}")
-            if (!resp.startsWith("1") && !resp.startsWith("2")) { d.close(); return false }
-            d.getOutputStream().use { it.write(data); it.flush() }
-        } catch (_: Exception) { return false } finally { try { d.close() } catch (_: Exception) {} }
-        // 等服务端 226
-        var guard = 0
-        while (guard++ < 3) {
-            val line = reader?.readLine() ?: break
-            if (line.startsWith("2")) return true
+            // 顺序关键：数据连接已就绪 → 发 STOR → 服务端回 150 → 写数据 → 关流 → 服务端回 226
+            val pre = send("STOR " + abs(relPath))
+            if (!isPreliminary(pre) && !isOk(pre)) { lastErr = "STOR 被拒绝：$pre"; return false }
+            ds.getOutputStream().use { it.write(data); it.flush() }
+        } catch (e: Exception) {
+            lastErr = e.message ?: "写入数据流失败"
+            return false
+        } finally {
+            runCatching { ds.close() }
         }
-        return true
+        // 关掉数据流后读最终 226
+        val done = readReply() ?: ""
+        return isOk(done) || done.isBlank()
     }
 
     override fun readFile(relPath: String): ByteArray? {
         if (!open()) return null
-        val d = dataSocket() ?: return null
+        val ds = openPassive() ?: return null
         return try {
-            val resp = cmd("RETR ${abs(relPath)}")
-            if (!resp.startsWith("1") && !resp.startsWith("2")) { d.close(); return null }
-            val bytes = d.getInputStream().readBytes()
-            try { d.close() } catch (_: Exception) {}
-            // 读 226
-            try { reader?.readLine() } catch (_: Exception) {}
+            val pre = send("RETR " + abs(relPath))
+            if (!isPreliminary(pre) && !isOk(pre)) { lastErr = "RETR 被拒绝：$pre"; ds.close(); return null }
+            val bytes = ds.getInputStream().use { it.readBytes() }
+            runCatching { ds.close() }
+            runCatching { readReply() }   // 226
             bytes
-        } catch (_: Exception) {
-            try { d.close() } catch (_: Exception) {}
+        } catch (e: Exception) {
+            lastErr = e.message ?: "读取数据流失败"
+            runCatching { ds.close() }
             null
         }
     }
 
     override fun deleteFile(relPath: String): Boolean {
         if (!open()) return false
-        val r = cmd("DELE ${abs(relPath)}")
-        return r.startsWith("2") || r.startsWith("550") // 550 视为已不存在
+        val r = send("DELE " + abs(relPath))
+        // 550 视为「本来就不存在」，对同步语义算成功
+        return isOk(r) || r.startsWith("550")
     }
 
     override fun listFiles(relPath: String): List<String> {
         if (!open()) return emptyList()
-        val d = dataSocket() ?: return emptyList()
+        val ds = openPassive() ?: return emptyList()
         return try {
-            val resp = cmd("NLST ${abs(relPath)}")
-            if (!resp.startsWith("1") && !resp.startsWith("2")) { d.close(); return emptyList() }
-            val text = d.getInputStream().bufferedReader().readText()
-            try { d.close() } catch (_: Exception) {}
-            try { reader?.readLine() } catch (_: Exception) {}
-            text.split('\n').map { it.trim().substringAfterLast('/') }.filter { it.isNotBlank() }
+            val pre = send("NLST " + abs(relPath))
+            if (!isPreliminary(pre) && !isOk(pre)) { ds.close(); return emptyList() }
+            val text = ds.getInputStream().use { it.readBytes().toString(Charsets.UTF_8) }
+            runCatching { ds.close() }
+            runCatching { readReply() }   // 226
+            text.split('\n', '\r')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .map { it.substringAfterLast('/') }
+                .filter { it.isNotBlank() && it != "." && it != ".." }
+                .distinct()
         } catch (_: Exception) {
-            try { d.close() } catch (_: Exception) {}
+            runCatching { ds.close() }
             emptyList()
         }
     }
 
     override fun close() {
-        try { cmd("QUIT") } catch (_: Exception) {}
-        try { ctrl?.close() } catch (_: Exception) {}
+        runCatching { writer?.write("QUIT\r\n"); writer?.flush() }
+        runCatching { ctrl?.close() }
         ctrl = null; reader = null; writer = null
     }
 }

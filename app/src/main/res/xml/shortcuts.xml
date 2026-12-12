@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  长按 APP 图标弹出的快捷方式（v3.18.46）
+  · 安全维护：主界面出问题时的应急入口（备份 / 日志 / 同步）
+  · 其余两项复用主界面的 tab 直达
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- ① 安全维护（独立 Activity，不依赖主界面） -->
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="security"
+        android:shortcutLongLabel="@string/shortcut_security_long"
+        android:shortcutShortLabel="@string/shortcut_security_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.qtwl.gateway.security.SecurityActivity"
+            android:targetPackage="com.qtwl.gateway" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <!-- ② 数据备份（直达同步页） -->
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="sync"
+        android:shortcutLongLabel="@string/shortcut_sync_long"
+        android:shortcutShortLabel="@string/shortcut_sync_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.qtwl.gateway.MainActivity"
+            android:targetPackage="com.qtwl.gateway">
+            <extra android:name="goto" android:value="sync" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <!-- ③ 退出网关（快速停机） -->
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="stopgateway"
+        android:shortcutLongLabel="@string/shortcut_stop_long"
+        android:shortcutShortLabel="@string/shortcut_stop_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.qtwl.gateway.MainActivity"
+            android:targetPackage="com.qtwl.gateway">
+            <extra android:name="goto" android:value="stop" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+</shortcuts>

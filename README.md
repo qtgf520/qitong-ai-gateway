@@ -9,7 +9,7 @@
 > Recommended: Uninstall old version OR clear app data → Install new version → Import backup.
 
 > **包名 / Package：** `com.qtwl.gateway`  
-> **最新版本 / Latest：** v3.18.45 (versionCode=234)  
+> **最新版本 / Latest：** v3.18.46 (versionCode=235)  
 > **开源协议 / License：** Apache 2.0  
 > **语言 / Languages：** 🌐 15 languages (CN/EN/JP/KR/FR/DE/ES/RU/PT/VN/TH/AR/HI/ID)
 > **官方QQ群 / QQ Group：** [1007488535](https://qm.qq.com/q/1007488535) 💬
@@ -179,6 +179,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full changelog.
 
 | Version | Key Features |
 |:--------|:-------------|
+| **v3.18.46** | 🔄 **修远程同步全线不可用（FTP/SFTP/WebDAV）+ 长按图标进安全维护页** — FTP 三处致命协议 bug：①`open()` 与 `dataSocket()` 各发一次 PASV（连接被丢弃、命令全错位）、②`cmd()` 多行解析对单行响应永不 break（吞掉下一条响应、协议流彻底乱套）、③`writeFile` 时序反了（150 被吞→卡死）；按 RFC 959 重写（open 只登录、readReply 严格解析、传输现开 PASV、内网 IP 回落对端地址、ISO_8859_1）。SFTP `test()` 不再把「目录没建」误判成连不上（逐级创建）；WebDAV `test()` 改 PROPFIND Depth:0（GET 目录返 405 被误判）。新增长按图标快捷方式：安全维护 / 数据同步 / 退出网关；**安全维护页为独立纯原生 Activity**（不碰 Compose/WebView，主界面崩了也能救）：一键备份（明文/加密）、备份历史、导出日志包（应用信息+崩溃日志+logcat 500 行）、崩溃日志查看/清除、远程同步上传拉取+通道连通性测试、设备信息。双轨 v3.18.46 / v3.18.46-32（vC=235） |
 | **v3.18.45** | 🎯 **真凶定位：WebView 被埋在 Compose 毛玻璃子树里致持续闪屏** — `MainScreen` 层级为 `Box(layerBackdrop 毛玻璃) > AnimatedContent(转场) > RemoteSitesScreen(列表) > RemoteWebAdminScreen(WebView)` 外加悬浮玻璃胶囊；`layerBackdrop` 需逐帧采样下层像素做模糊 → 把 WebView 拖进每帧重绘；兄弟节点重组又反复重测布局 → 画面持续抖动。前两版改注入/改进度条无效正因如此。修法：整页搬进**纯原生 `android.app.Dialog`**（顶栏/进度条/WebView 全用原生 View 手搭，Compose 只负责开关窗口）+ Dialog 显示时把 Activity 内容根 View 置 `INVISIBLE` 跳过底层 draw pass。附带修 `webViewRef` 全局变量串台、token 真值校验防 `"null"` 回环。双轨 v3.18.45 / v3.18.45-31（vC=234） |
 | **v3.18.44** | 🎯 **彻底修「打开管理后浏览器一直闪」** — 真根因：进度条与 WebView 同列在 `Column` 里、高度随 `progress` 在 4dp↔0dp 抖动，而线上管理页大量轮询（1s/4s/8s 多个 setInterval）让 progress 在 99↔100 反复横跳 → WebView 高度反复重测 → 页面反复 relayout。修法：①进度条改 overlay 恒定 3dp 完全不参与 WebView 测量、②WebView 抽成独立 skippable 子组件（`onProgress` 用 remember 稳定 lambda）、③允许写进度 100 让进度条正常消失。双轨 v3.18.44 / v3.18.44-30（vC=233） |
 | **v3.18.43** | 🌐 **修「打开管理」爆闪 + 通知栏对齐 APP 样式** — 爆闪三根因全铲：①`AndroidView` factory 里写 Compose state 致反复重建（改普通 holder 类）、②`onPageFinished` 兜底 reload 无上限（`compareAndSet` 限 1 次）、③`shouldInterceptRequest` 拦截与真实导航互扰（改 `loadDataWithBaseURL` 单次导航）；附带修进度条条件插入改恒定 slot + `DisposableEffect` 释放 WebView。通知栏改 APP 同款：`🟢 线上网关 · 站点 · 模型` 标题 + 📊在途/📈当前模型/🌐地址分节 + 多站点逐行灯标，小图标统一 `ic_menu_share`，内容不变不重建。双轨 v3.18.43 / v3.18.43-29（vC=232） |

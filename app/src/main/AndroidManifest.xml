@@ -53,7 +53,19 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 长按图标快捷方式（v3.18.46） -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- ★ 安全维护页（v3.18.46）：独立 Activity，纯原生 View，不依赖主界面 -->
+        <activity
+            android:name=".security.SecurityActivity"
+            android:exported="true"
+            android:label="@string/shortcut_security_short"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- 网关前台服务 -->
         <service

@@ -4,4 +4,11 @@
     <string name="channel_description">保持AI网关后台运行</string>
     <string name="service_running">AI网关运行中</string>
     <string name="notification_text">端口 8889 · 点击打开管理界面</string>
+    <!-- 长按图标快捷方式（v3.18.46） -->
+    <string name="shortcut_security_short">安全维护</string>
+    <string name="shortcut_security_long">安全维护：备份 / 日志 / 同步</string>
+    <string name="shortcut_sync_short">数据同步</string>
+    <string name="shortcut_sync_long">多设备同步：上传 / 拉取</string>
+    <string name="shortcut_stop_short">退出网关</string>
+    <string name="shortcut_stop_long">停止网关服务</string>
 </resources>

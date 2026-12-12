@@ -121,6 +121,23 @@ fun MainScreen(
     // Observe locale changes at the navigation root so every tab recomposes.
     val languageTick = TranslationManager.currentLanguageFlow.collectAsState().value
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    // ★ v3.18.46 消费长按图标快捷方式的一次性跳转意图
+    LaunchedEffect(Unit) {
+        val want = com.qtwl.gateway.GatewayApplication.pendingGoto
+        if (want.isNotBlank()) {
+            com.qtwl.gateway.GatewayApplication.pendingGoto = ""
+            when (want) {
+                "sync" -> selectedTab = 10          // 多设备同步
+                "stop" -> runCatching {
+                    // 直接停网关前台服务
+                    context.startService(
+                        android.content.Intent(context, com.qtwl.gateway.service.GatewayForegroundService::class.java)
+                            .putExtra("stop_service", true)
+                    )
+                }
+            }
+        }
+    }
     // ★★ 系统返回键适配：二级页（5-9）按返回回到设置页(4)，主 tab 交给系统退出 ★★
     androidx.activity.compose.BackHandler(enabled = selectedTab >= 5) {
         selectedTab = 4
