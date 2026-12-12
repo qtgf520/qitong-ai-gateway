@@ -45,6 +45,7 @@ import io.ktor.utils.io.writeFully
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -1464,7 +1465,7 @@ private suspend fun forwardRequest(call: ApplicationCall, database: AppDatabase)
         call.attributes.put(PROVIDER_ID_KEY, model.providerId)
         val body = requestJson.forUpstream(model.modelId).toString().encodeToByteArray()
         ProviderRateLimiter.withPermit(provider.id) {
-            pipeNormalResponse(call, provider, body, "/v1/$effectivePath", database, model.useProxy)
+            pipeNormalResponse(call, provider, body, "/v1/$effectivePath", model.useProxy)
         }
         return
     }
@@ -1545,7 +1546,7 @@ private suspend fun forwardRequest(call: ApplicationCall, database: AppDatabase)
                 if (stream) {
                     pipeStreamResponse(call, provider, body, "/v1/$effectivePath", model.modelId, model.providerId, database, model.useProxy)
                 } else {
-                    pipeNormalResponse(call, provider, body, "/v1/$effectivePath", database, model.useProxy)
+                    pipeNormalResponse(call, provider, body, "/v1/$effectivePath", model.useProxy)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -1759,8 +1760,7 @@ private suspend fun pipeNormalResponse(
     provider: Provider,
     rawBody: ByteArray,
     path: String,
-    database: AppDatabase,
-    useProxy: Boolean = true
+    useProxy: Boolean
 ) {
     try {
         val resolvedUrl = provider.resolvedBaseUrl.trimEnd('/')
@@ -1798,7 +1798,6 @@ private suspend fun pipeNormalResponse(
         var contentType: String = "application/json"
         var statusCode: HttpStatusCode = HttpStatusCode.OK
         var respCode: Int = 200
-        var finishReason: String? = null
         withContext(Dispatchers.IO) {
             // ★★★ v3.18.40 多 key 轮转 + 同 key 指数退避（单 key 时等价于旧行为）★★★
             val response = KeyPoolManager.executeWithKeyRotation(
@@ -1811,8 +1810,7 @@ private suspend fun pipeNormalResponse(
             )
             response.use { resp ->
                 respBytes = resp.body?.bytes() ?: byteArrayOf()
-                GatewayForegroundService.trafficDownloadBytes.addAndGet(respBytes.size.toLong())
-                GatewayForegroundService.totalDownloadBytes.addAndGet(respBytes.size.toLong())
+                recordDownload(respBytes.size)
                 contentType = resp.header("Content-Type") ?: "application/json"
                 statusCode = HttpStatusCode.fromValue(resp.code)
                 respCode = resp.code
@@ -1826,89 +1824,26 @@ private suspend fun pipeNormalResponse(
                 if (respBytes.isEmpty()) {
                     throw Exception("Upstream ${resp.code}: empty response body")
                 }
-                // ★★ 新：chat/completions 返回内容空白（choices为空或无content），也触发故障转移
-                if (path.contains("chat/completions") || path.contains("completions")) {
-                    try {
-                        val respStr = respBytes.decodeToString()
-                        val respJson = proxyJson.parseToJsonElement(respStr).jsonObject
-                        val choices = respJson["choices"]?.jsonArray
-                        if (choices == null || choices.isEmpty()) {
-                            throw Exception("Upstream ${resp.code}: empty choices in response")
-                        }
-                        val firstChoice = choices[0].jsonObject
-                        val msg = firstChoice["message"]?.jsonObject
-                        val toolCalls = msg?.get("tool_calls") as? kotlinx.serialization.json.JsonArray
-                        val hasToolCalls = toolCalls != null && toolCalls.isNotEmpty()
-                        val content = try {
-                            when (val c = msg?.get("content")) {
-                                null -> null
-                                is kotlinx.serialization.json.JsonPrimitive -> c.content.takeIf { it != "null" }
-                                is kotlinx.serialization.json.JsonArray -> c.mapNotNull { p ->
-                                    try { (p as? kotlinx.serialization.json.JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull } catch (_: Exception) { null }
-                                }.joinToString("\n").ifBlank { null }
-                                else -> null
-                            }
-                        } catch (_: Exception) { null }
-                        if (!hasToolCalls && content.isNullOrBlank()) {
-                            throw Exception("Upstream ${resp.code}: blank content in response")
-                        }
-                        // ★★ 检测 finish_reason=length ★★
-                        finishReason = firstChoice["finish_reason"]?.jsonPrimitive?.content
-                    } catch (e: Exception) {
-                        if (e.message?.startsWith("Upstream") == true) throw e
+                if (path.endsWith("/completions")) {
+                    val completion = proxyJson.parseToJsonElement(respBytes.decodeToString()).jsonObject
+                    val choice = completion.firstChoice() ?: throw IOException("Empty upstream choices")
+                    val message = choice["message"] as? JsonObject
+                    val tools = message?.get("tool_calls") as? JsonArray
+                    if (tools.isNullOrEmpty() && completion.completionText().isBlank()) {
+                        throw IOException("Empty upstream completion")
+                    }
+                    if (choice["finish_reason"] == JsonPrimitive("length") &&
+                        tools.isNullOrEmpty() && GatewayForegroundService.getAutoContinueOnLength()
+                    ) {
+                        val next = performAutoContinue(provider, rawBody, completion.completionText(), path, useProxy)
+                        if (next != null) respBytes = completion.appendCompletion(next).toString().encodeToByteArray()
                     }
                 }
             }
         }
-
-        // ★★ 自动检测输出截断并继续请求（在发送响应之前处理）★★
-        if ((path.contains("chat/completions") || path.contains("completions")) && finishReason == "length") {
-            GatewayForegroundService.addDebugLog(" 检测到输出截断(finish_reason=length)，自动继续请求...")
-            val originalBodyStr = rawBody.decodeToString()
-            val bodyJson = proxyJson.parseToJsonElement(originalBodyStr).jsonObject
-            val previousContent = extractContentFromResponse(proxyJson.parseToJsonElement(respBytes.decodeToString()).jsonObject)
-            val usage = proxyJson.parseToJsonElement(respBytes.decodeToString()).jsonObject["usage"]?.jsonObject
-            val completionTokensSoFar = usage?.get("completion_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0
-
-            if (previousContent.isNotBlank()) {
-                // 在新 IO 上下文中执行继续请求
-                val mergedResponse = withContext(Dispatchers.IO) {
-                    performAutoContinue(
-                        call = call,
-                        provider = provider,
-                        originalBody = rawBody,
-                        bodyJson = bodyJson,
-                        previousContent = previousContent,
-                        completionTokensSoFar = completionTokensSoFar,
-                        path = path,
-                        database = database,
-                        useProxy = useProxy
-                    )
-                }
-                if (mergedResponse != null) {
-                    call.respondBytesWriter(contentType = ContentType.Application.Json.withCharset(Charsets.UTF_8), status = statusCode) {
-                        writeFully(mergedResponse)
-                        flush()
-                    }
-                } else {
-                    // 继续请求失败，返回原始响应
-                    call.respondBytesWriter(contentType = ContentType.parse(contentType), status = statusCode) {
-                        writeFully(respBytes)
-                        flush()
-                    }
-                }
-            } else {
-                call.respondBytesWriter(contentType = ContentType.parse(contentType), status = statusCode) {
-                    writeFully(respBytes)
-                    flush()
-                }
-            }
-        } else {
-            // 正常响应，无截断
-            call.respondBytesWriter(contentType = ContentType.parse(contentType), status = statusCode) {
-                writeFully(respBytes)
-                flush()
-            }
+        call.respondBytesWriter(contentType = ContentType.parse(contentType), status = statusCode) {
+            writeFully(respBytes)
+            flush()
         }
 
         // ★★ 记入最优模型（用真实请求耗时作为延迟参考）
@@ -1992,250 +1927,96 @@ private suspend fun pipeStreamResponse(
         }
     }
 
-    if (!response.isSuccessful) {
-        val errBody = withContext(Dispatchers.IO) { response.body?.bytes()?.decodeToString()?.take(200) ?: "Unknown" }
-        response.close()
-        throw Exception("Upstream stream ${response.code}: $errBody")
-    }
+    response.use { upstream ->
+        if (!upstream.isSuccessful) throw IOException("Upstream stream HTTP ${upstream.code}")
+        val body = upstream.body ?: throw IOException("Missing upstream response")
+        val source = body.source()
+        if (!withContext(Dispatchers.IO) { source.request(1) }) throw IOException("Empty upstream stream")
+        val type = upstream.header("Content-Type")
+        val status = HttpStatusCode.fromValue(upstream.code)
+        val autoContinue = GatewayForegroundService.getAutoContinueOnLength()
+        val isJson = if (type == null) {
+            withContext(Dispatchers.IO) { source.peek().readByte().toInt() == '{'.code }
+        } else !OpenAiStreamCompat.isEventStream(type)
 
-    val ct = response.header("Content-Type") ?: "text/event-stream"
-    val respStatus = HttpStatusCode.fromValue(response.code)
-
-    // Some OpenAI-compatible upstreams ignore stream=true and return a normal
-    // JSON chat.completion.  Passing that body through with application/json
-    // leaves SSE-only clients (including Hermes Agent) waiting with no text.
-    if (path.contains("chat/completions") && !OpenAiStreamCompat.isEventStream(ct)) {
-        val responseBytes = withContext(Dispatchers.IO) {
-            response.use { it.body?.bytes() ?: byteArrayOf() }
-        }
-        if (responseBytes.isEmpty()) {
-            throw Exception("Upstream stream ${response.code}: empty response body")
-        }
-        val sseBytes = try {
-            OpenAiStreamCompat.chatCompletionJsonToSse(responseBytes.toString(Charsets.UTF_8))
-        } catch (error: Exception) {
-            throw Exception("Upstream stream ${response.code}: ${error.message}", error)
-        }
-        GatewayForegroundService.trafficDownloadBytes.addAndGet(sseBytes.size.toLong())
-        GatewayForegroundService.totalDownloadBytes.addAndGet(sseBytes.size.toLong())
-        call.respondBytesWriter(contentType = ContentType.Text.EventStream, status = respStatus) {
-            writeFully(sseBytes)
-            flush()
+        if (isJson) {
+            // Some providers ignore stream=true. Validate before committing so failover is still possible.
+            val completion = withContext(Dispatchers.IO) {
+                proxyJson.parseToJsonElement(body.string()).jsonObject
+            }
+            val next = if (autoContinue && completion.firstChoice()?.get("finish_reason") == JsonPrimitive("length")) {
+                performAutoContinue(provider, rawBody, completion.completionText(), path, useProxy)
+            } else null
+            val result = if (next == null) completion else completion.appendCompletion(next)
+            val bytes = OpenAiStreamCompat.chatCompletionJsonToSse(result.toString())
+            call.respondBytesWriter(contentType = ContentType.Text.EventStream, status = status) {
+                writeFully(bytes)
+                flush()
+            }
+            recordDownload(bytes.size)
+        } else {
+            call.respondBytesWriter(contentType = ContentType.Text.EventStream, status = status) {
+                withContext(Dispatchers.IO) {
+                    val usage = relayChatStream(
+                        source = source,
+                        autoContinue = autoContinue,
+                        emit = { bytes ->
+                            writeFully(bytes)
+                            flush()
+                            recordDownload(bytes.size)
+                        },
+                        continueText = { text -> performAutoContinue(provider, rawBody, text, path, useProxy) },
+                    )
+                    if (usage != null && usage.tokenCount("total_tokens") > 0) {
+                        try {
+                            database.tokenUsageDao().insert(TokenUsage(
+                                providerId = providerId,
+                                modelId = modelId,
+                                promptTokens = usage.tokenCount("prompt_tokens"),
+                                completionTokens = usage.tokenCount("completion_tokens"),
+                                totalTokens = usage.tokenCount("total_tokens"),
+                                apiKeyLabel = call.apiKeyLabel,
+                            ))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            GatewayForegroundService.addDebugLog("Token 统计失败: ${error.javaClass.simpleName}")
+                        }
+                    }
+                }
+            }
         }
         GatewayScheduler.markModelSuccess(modelId, providerId, System.currentTimeMillis() - pipeStartTime)
-        return
-    }
-
-    val bodyStream = response.body?.byteStream() ?: run {
-        response.close()
-        throw Exception("Upstream stream ${response.code}: empty response body")
-    }
-
-    // ★★ 流式预读首块：若上游连接建立后立刻失败/空流，在响应开始前抛出异常，触发故障转移 ★★
-    val firstBuffer = ByteArray(4096)
-    var firstRead: Int
-    try {
-        firstRead = withContext(Dispatchers.IO) { bodyStream.read(firstBuffer) }
-    } catch (e: Exception) {
-        response.close()
-        throw Exception("Upstream stream ${response.code}: ${e.message}", e)
-    }
-    if (firstRead == -1 || firstRead == 0) {
-        response.close()
-        throw Exception("Upstream stream ${response.code}: upstream closed/empty stream on first read")
-    }
-
-    // 2. 在 CIO 线程上启动流式写，从 IO 流读取并逐块转发
-    call.respondBytesWriter(contentType = ContentType.parse(ct), status = respStatus) {
-        val buffer = ByteArray(4096)  // 4KB 小缓冲区，延迟最低
-        val accumulatedBytes = java.io.ByteArrayOutputStream(32768)
-        var bytesRead: Int
-
-        try {
-            // 先写预读的首块，再继续读剩余流
-            writeFully(firstBuffer, 0, firstRead)
-            flush()
-            GatewayForegroundService.trafficDownloadBytes.addAndGet(firstRead.toLong())
-            GatewayForegroundService.totalDownloadBytes.addAndGet(firstRead.toLong())
-            if (path.contains("chat/completions")) {
-                accumulatedBytes.write(firstBuffer, 0, firstRead)
-            }
-            while (true) {
-                bytesRead = withContext(Dispatchers.IO) {
-                    try { bodyStream.read(buffer) } catch (_: Exception) { -1 }
-                }
-                if (bytesRead == -1) break
-
-                writeFully(buffer, 0, bytesRead)
-                flush()
-                GatewayForegroundService.trafficDownloadBytes.addAndGet(bytesRead.toLong())
-                GatewayForegroundService.totalDownloadBytes.addAndGet(bytesRead.toLong())
-                if (path.contains("chat/completions")) {
-                    accumulatedBytes.write(buffer, 0, bytesRead)
-                }
-            }
-
-                        if (path.contains("chat/completions")) {
-                val fullStream = accumulatedBytes.toString(Charsets.UTF_8.name())
-                if (!OpenAiStreamCompat.hasDataFrame(fullStream)) {
-                    val errorFrame = OpenAiStreamCompat.emptyStreamErrorFrame()
-                    writeFully(errorFrame)
-                    GatewayForegroundService.trafficDownloadBytes.addAndGet(errorFrame.size.toLong())
-                    GatewayForegroundService.totalDownloadBytes.addAndGet(errorFrame.size.toLong())
-                }
-                // ★★ 注意：DONE 帧延后到 usage 解析+续写之后统一补写，这里先不写 ★★
-            }
-
-            var ctok = 0
-            // 流结束后解析 usage
-            if (path.contains("chat/completions")) {
-                withContext(Dispatchers.IO) {
-                    try {
-                        val fullStr = accumulatedBytes.toString(Charsets.UTF_8.name())
-                        val usageMatch = Regex(""""usage"\s*:\s*\{[^{}]+\}""").find(fullStr)
-                        if (usageMatch != null) {
-                            val usageStr = usageMatch.value
-                            val pt = Regex(""""prompt_tokens"\s*:\s*(\d+)""").find(usageStr)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                            ctok = Regex(""""completion_tokens"\s*:\s*(\d+)""").find(usageStr)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                            val tt = Regex(""""total_tokens"\s*:\s*(\d+)""").find(usageStr)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                            if (tt > 0) database.tokenUsageDao().insert(TokenUsage(providerId = providerId, modelId = modelId, promptTokens = pt, completionTokens = ctok, totalTokens = tt, apiKeyLabel = call.apiKeyLabel))
-                        }
-
-                        // ★★ 流式响应结束后检测 finish_reason=length，在同一响应流内追加续写内容 ★★
-                        val sseFrames = OpenAiStreamCompat.parseSseFrames(fullStr)
-                        val lastChoice = sseFrames.lastOrNull { it.containsKey("choices") }
-                            ?.get("choices")?.jsonArray?.lastOrNull()?.jsonObject
-                        val finishReason = lastChoice?.get("finish_reason")?.jsonPrimitive?.content
-                        if (finishReason == "length" && ctok > 0 && GatewayForegroundService.getAutoContinueOnLength()) {
-                            GatewayForegroundService.addDebugLog(" 流式检测到输出截断(finish_reason=length)，自动续写...")
-                            val fullContent = sseFrames.mapNotNull { frame ->
-                                frame["choices"]?.jsonArray?.mapNotNull { choice ->
-                                    choice.jsonObject["delta"]?.jsonObject
-                                        ?.get("content")?.jsonPrimitive?.contentOrNull
-                                }
-                            }.flatten().joinToString("")
-
-                            if (fullContent.isNotBlank()) {
-                                val bodyJson2 = proxyJson.parseToJsonElement(rawBody.decodeToString()).jsonObject
-                                val contResp = performAutoContinue(
-                                    call = call,
-                                    provider = provider,
-                                    originalBody = rawBody,
-                                    bodyJson = bodyJson2,
-                                    previousContent = fullContent,
-                                    completionTokensSoFar = ctok,
-                                    path = path,
-                                    database = database,
-                                    useProxy = useProxy
-                                )
-                                if (contResp != null) {
-                                    try {
-                                        val contJson = proxyJson.parseToJsonElement(contResp.decodeToString()).jsonObject
-                                        val contText = extractContentFromResponse(contJson)
-                                        val contFinish = contJson["choices"]?.jsonArray
-                                            ?.firstOrNull()?.jsonObject?.get("finish_reason")?.jsonPrimitive?.content ?: "stop"
-                                        if (contText.isNotBlank()) {
-                                            // 把续写内容作为新的 SSE 帧追加到已打开的响应流中（在 DONE 之前）
-                                            val chunkId = contJson["id"]?.jsonPrimitive?.contentOrNull ?: "chatcmpl-cont"
-                                            val created = contJson["created"]?.jsonPrimitive?.contentOrNull
-                                                ?: (System.currentTimeMillis() / 1000).toString()
-                                            val contChunk = proxyJson.encodeToString(buildJsonObject {
-                                                put("id", JsonPrimitive(chunkId))
-                                                put("object", JsonPrimitive("chat.completion.chunk"))
-                                                put("created", JsonPrimitive(created))
-                                                put("model", JsonPrimitive(contJson["model"]?.jsonPrimitive?.contentOrNull ?: modelId))
-                                                put("choices", JsonArray(listOf(buildJsonObject {
-                                                    put("index", JsonPrimitive(0))
-                                                    put("delta", buildJsonObject { put("content", JsonPrimitive(contText)) })
-                                                    put("finish_reason", JsonNull)
-                                                })))
-                                            })
-                                            writeFully(("data: $contChunk\n\n").toByteArray())
-                                            val stopChunk = proxyJson.encodeToString(buildJsonObject {
-                                                put("id", JsonPrimitive(chunkId))
-                                                put("object", JsonPrimitive("chat.completion.chunk"))
-                                                put("created", JsonPrimitive(created))
-                                                put("model", JsonPrimitive(contJson["model"]?.jsonPrimitive?.contentOrNull ?: modelId))
-                                                put("choices", JsonArray(listOf(buildJsonObject {
-                                                    put("index", JsonPrimitive(0))
-                                                    put("delta", buildJsonObject {})
-                                                    put("finish_reason", JsonPrimitive(contFinish))
-                                                })))
-                                            })
-                                            writeFully(("data: $stopChunk\n\n").toByteArray())
-                                            flush()
-                                            GatewayForegroundService.addDebugLog(" 流式续写完成，追加 ${contText.length} 字符")
-                                        }
-                                    } catch (ce: Exception) {
-                                        GatewayForegroundService.addDebugLog(" 流式续写失败: ${ce.message}")
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Exception) { }
-                }
-            }
-
-            // ★★ 统一补写 DONE 帧（放在最后，确保续写内容在 DONE 之前）★★
-            if (path.contains("chat/completions")) {
-                val fullStream = accumulatedBytes.toString(Charsets.UTF_8.name())
-                if (!OpenAiStreamCompat.hasDoneFrame(fullStream)) {
-                    val doneFrame = OpenAiStreamCompat.doneFrame()
-                    writeFully(doneFrame)
-                    GatewayForegroundService.trafficDownloadBytes.addAndGet(doneFrame.size.toLong())
-                    GatewayForegroundService.totalDownloadBytes.addAndGet(doneFrame.size.toLong())
-                }
-                flush()
-            }
-        } catch (e: Exception) {
-            if (GatewayForegroundService.getDebugMode()) {
-                GatewayForegroundService.addDebugLog(" STREAM WRITE ERR: ${e.message?.take(80)}")
-                com.qtwl.gateway.capture.PacketCapture.captureResp(
-                    httpStatus = response.code,
-                    elapsedMs = System.currentTimeMillis() - pipeStartTime,
-                    headers = "Content-Type: ${ct}",
-                    body = "Stream error: ${e.message?.take(200) ?: "unknown"}",
-                    bodySize = 0,
-                    modelId = modelId,
-                    isStream = true
-                )
-            }
-        } finally {
-            // ★★ 流式响应抓包
-            if (GatewayForegroundService.getDebugMode()) {
-                val totalBytes = GatewayForegroundService.trafficDownloadBytes.get()
-                com.qtwl.gateway.capture.PacketCapture.captureResp(
-                    httpStatus = response.code,
-                    elapsedMs = System.currentTimeMillis() - pipeStartTime,
-                    headers = "Content-Type: $ct",
-                    body = "[Stream: 流式响应内容，未记录]",
-                    bodySize = 0,
-                    modelId = modelId,
-                    isStream = true
-                )
-            }
-            withContext(Dispatchers.IO) { try { bodyStream.close(); response.close() } catch (_: Exception) { } }
+        if (GatewayForegroundService.getDebugMode()) {
+            com.qtwl.gateway.capture.PacketCapture.captureResp(
+                httpStatus = upstream.code,
+                elapsedMs = System.currentTimeMillis() - pipeStartTime,
+                headers = "Content-Type: $type",
+                body = "[Stream: 流式响应内容，未记录]",
+                bodySize = 0,
+                modelId = modelId,
+                isStream = true,
+            )
         }
     }
 }
 
-/**
- * ★★ 执行自动继续请求并返回合并后的响应体 ★★
- *
- * @return 合并后的完整响应 JSON bytes，失败返回 null
- */
+private fun recordDownload(count: Int) {
+    GatewayForegroundService.trafficDownloadBytes.addAndGet(count.toLong())
+    GatewayForegroundService.totalDownloadBytes.addAndGet(count.toLong())
+}
+
+/** The continuation is a single JSON completion. The caller decides how to merge or stream it. */
 private suspend fun performAutoContinue(
-    call: ApplicationCall,
     provider: Provider,
     originalBody: ByteArray,
-    bodyJson: JsonObject,
     previousContent: String,
-    completionTokensSoFar: Int,
     path: String,
-    database: AppDatabase,
-    useProxy: Boolean = true
-): ByteArray? {
-    try {
+    useProxy: Boolean,
+): JsonObject? {
+    if (previousContent.isBlank()) return null
+    return try {
+        val bodyJson = proxyJson.parseToJsonElement(originalBody.decodeToString()).jsonObject
         val messages = bodyJson["messages"]?.jsonArray ?: return null
 
         // ★★ 将上一轮助手回复追加到 messages 中 ★★
@@ -2251,7 +2032,7 @@ private suspend fun performAutoContinue(
             put("messages", JsonArray(updatedMessages))
             bodyJson["temperature"]?.let { put("temperature", it) }
             bodyJson["top_p"]?.let { put("top_p", it) }
-            bodyJson["stream"]?.let { put("stream", it) }
+            put("stream", JsonPrimitive(false))
             // ★★ v3.19.0：续写时使用探测到的模型最大输出值，让续写轮次尽可能拿满上限 ★★
             val modelIdStr = bodyJson["model"]?.jsonPrimitive?.content ?: ""
             val probedMax = if (modelIdStr.isNotBlank()) ModelMaxOutputProber.getCached(modelIdStr) else null
@@ -2272,7 +2053,7 @@ private suspend fun performAutoContinue(
         } else path
         val url = resolvedUrl + upstreamPath
         val httpClient = UpstreamClient.getClientForModel(useProxy)
-        val result: ByteArray? = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             // ★★★ v3.18.40 续写请求同样走多 key 轮转（单 key 时等价于旧行为）★★★
             val response = KeyPoolManager.executeWithKeyRotation(
                 providerId = provider.id,
@@ -2290,91 +2071,16 @@ private suspend fun performAutoContinue(
             )
             response.use { resp ->
                 val respBytes = resp.body?.bytes() ?: byteArrayOf()
-                GatewayForegroundService.trafficDownloadBytes.addAndGet(respBytes.size.toLong())
-                GatewayForegroundService.totalDownloadBytes.addAndGet(respBytes.size.toLong())
-
-                if (!resp.isSuccessful || respBytes.isEmpty()) {
-                    GatewayForegroundService.addDebugLog(" 自动继续请求失败: ${resp.code}")
-                    return@use
-                }
-
-                try {
-                    val respStr = respBytes.decodeToString()
-                    val respJson = proxyJson.parseToJsonElement(respStr).jsonObject
-                    val continueContent = extractContentFromResponse(respJson)
-
-                    if (continueContent.isNotBlank()) {
-                        val mergedContent = previousContent + continueContent
-                        val mergedFinishReason = respJson["choices"]?.jsonArray
-                            ?.firstOrNull()?.jsonObject?.get("finish_reason")?.jsonPrimitive?.content ?: "stop"
-
-                        val originalUsage = bodyJson["usage"]?.jsonObject
-                        val continueUsage = respJson["usage"]?.jsonObject
-                        val mergedResponse = buildJsonObject {
-                            put("id", JsonPrimitive("chatcmpl-${UUID.randomUUID().toString().take(8)}"))
-                            put("object", JsonPrimitive("chat.completion"))
-                            put("created", JsonPrimitive(System.currentTimeMillis() / 1000))
-                            put("model", JsonPrimitive(bodyJson["model"]?.jsonPrimitive?.content ?: "unknown"))
-                            put("choices", JsonArray(listOf(buildJsonObject {
-                                put("index", JsonPrimitive(0))
-                                put("message", buildJsonObject {
-                                    put("role", JsonPrimitive("assistant"))
-                                    put("content", JsonPrimitive(mergedContent))
-                                })
-                                put("finish_reason", JsonPrimitive(mergedFinishReason))
-                            })))
-                            if (originalUsage != null || continueUsage != null) {
-                                put("usage", buildJsonObject {
-                                    put("prompt_tokens", JsonPrimitive(
-                                        (originalUsage?.get("prompt_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0) +
-                                                (continueUsage?.get("prompt_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0)
-                                    ))
-                                    put("completion_tokens", JsonPrimitive(
-                                        completionTokensSoFar +
-                                                (continueUsage?.get("completion_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0)
-                                    ))
-                                    put("total_tokens", JsonPrimitive(
-                                        (originalUsage?.get("total_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0) +
-                                                (continueUsage?.get("total_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0)
-                                    ))
-                                })
-                            }
-                        }
-
-                        GatewayForegroundService.addDebugLog(" 自动继续请求完成，追加了 ${continueContent.length} 字符")
-                        return@withContext mergedResponse.toString().toByteArray(Charsets.UTF_8)
-                    }
-                } catch (e: Exception) {
-                    GatewayForegroundService.addDebugLog(" 解析继续响应失败: ${e.message}")
-                }
+                recordDownload(respBytes.size)
+                if (!resp.isSuccessful || respBytes.isEmpty()) return@withContext null
+                proxyJson.parseToJsonElement(respBytes.decodeToString()).jsonObject
+                    .takeIf { it.completionText().isNotBlank() }
             }
-            null
         }
-        return result
-    } catch (e: Exception) {
-        GatewayForegroundService.addDebugLog(" 自动继续请求异常: ${e.message}")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        GatewayForegroundService.addDebugLog("自动续写失败: ${error.javaClass.simpleName}")
+        null
     }
-    return null
-}
-
-/**
- * 从响应中提取文本内容
- */
-private fun extractContentFromResponse(respJson: JsonObject?): String {
-    if (respJson == null) return ""
-    return try {
-        val choices = respJson["choices"]?.jsonArray
-        if (choices != null && choices.isNotEmpty()) {
-            val firstChoice = choices[0].jsonObject
-            val msg = firstChoice["message"]?.jsonObject
-            val content = msg?.get("content")
-            when (content) {
-                is JsonPrimitive -> content.content
-                is JsonArray -> content.mapNotNull { part ->
-                    try { (part as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull } catch (_: Exception) { null }
-                }.joinToString("\n")
-                else -> ""
-            }
-        } else ""
-    } catch (_: Exception) { "" }
 }
