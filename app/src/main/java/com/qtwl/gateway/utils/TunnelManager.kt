@@ -45,7 +45,7 @@ object TunnelManager {
 
     fun available(context: Context): Boolean = binary(context).exists()
 
-    fun isRunning(): Boolean = process?.isAlive == true
+    fun isRunning(): Boolean = process?.isRunningCompat() == true
 
     /**
      * ★ 修复「lookup api.trycloudflare.com on [::1]:53 connection refused」★★★
@@ -184,7 +184,7 @@ object TunnelManager {
     }
 
     fun stop() {
-        runCatching { process?.destroyForcibly() }
+        runCatching { process?.destroyForciblyCompat() }
         process = null
         LocalDnsProxy.stop()
         _state.value = State()

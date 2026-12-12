@@ -176,7 +176,7 @@ object ShellRunner {
             val tOut = drain(proc.inputStream, outBuf)
             val tErr = drain(proc.errorStream, errBuf)
 
-            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            val finished = proc.waitForCompat(timeoutMs, TimeUnit.MILLISECONDS)
 
             if (!finished) {
                 // 超时：先温和终止进程树，再强杀，最后把已读到的输出照样返回
@@ -288,13 +288,13 @@ object ShellRunner {
     private fun killTree(proc: Process) {
         try {
             proc.destroy()
-            if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                proc.destroyForcibly()
-                proc.waitFor(1500, TimeUnit.MILLISECONDS)
+            if (!proc.waitForCompat(1500, TimeUnit.MILLISECONDS)) {
+                proc.destroyForciblyCompat()
+                proc.waitForCompat(1500, TimeUnit.MILLISECONDS)
             }
         } catch (_: Throwable) {
             try {
-                proc.destroyForcibly()
+                proc.destroyForciblyCompat()
             } catch (_: Throwable) {
             }
         }

@@ -5,25 +5,22 @@ import android.content.SharedPreferences
 import com.qtwl.gateway.GatewayApplication
 import com.qtwl.gateway.data.db.AppDatabase
 import com.qtwl.gateway.data.model.AiModel
+import com.qtwl.gateway.data.model.Provider
 import com.qtwl.gateway.data.model.findByRouteKey
+import com.qtwl.gateway.gateway.ProviderRateLimiter
+import com.qtwl.gateway.gateway.requestAssistantCompletion
 import com.qtwl.gateway.utils.localizedText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * 群聊模式（虚拟沙箱 + AI互聊 + 总结）
@@ -38,9 +35,6 @@ object GroupChatManager {
     private const val KEY_GROUP_CHAT_MODELS = "group_chat_models"
     private const val KEY_GROUP_CHAT_SUMMARIZER = "group_chat_summarizer"
     private const val KEY_GROUP_CHAT_MAX_ROUND = "group_chat_max_rounds"
-
-    private val DEFAULT_CT = "application/json; charset=utf-8".toMediaType()
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
 
     // ============ 配置 ============
 
@@ -74,13 +68,13 @@ object GroupChatManager {
     suspend fun executeGroupChat(
         database: AppDatabase,
         userMsg: String,
+        allModels: List<AiModel>,
     ): String = withContext(Dispatchers.IO) {
         val participantIds = getParticipantModels()
         if (participantIds.isEmpty()) {
             return@withContext localizedText("群聊模式已开启，但未选择参与模型。请在管理页配置。", "Group chat is enabled, but no participant models are selected. Configure them on the management page.")
         }
 
-        val allModels = database.aiModelDao().getEnabledModelsList().filter { it.isEnabled }
         val summarizerId = getSummarizerModel()
         val maxRounds = getMaxRounds()
 
@@ -97,30 +91,28 @@ object GroupChatManager {
             fullLog.add("")
             fullLog.add(localizedText("## 第 $round 轮", "## Round $round"))
 
-            val futures = participantIds.mapNotNull { modelId ->
+            // 同一轮使用相同历史，并发任务只返回结果，由父协程按成员顺序写入。
+            val history = fullLog.joinToString("\n")
+            val replies = participantIds.mapNotNull { modelId ->
                 val model = allModels.findByRouteKey(modelId) ?: return@mapNotNull null
                 val provider = database.providerDao().getProviderById(model.providerId) ?: return@mapNotNull null
                 if (!provider.isEnabled) return@mapNotNull null
 
-                launch {
+                async {
                     semaphore.withPermit {
                         try {
-                            val bodyJson = buildGroupTurnJson(
-                                model.modelId, model.displayName, userMsg,
-                                fullLog.joinToString("\n"), round == 1
-                            )
-                            val (reply, _) = callUpstream(provider, bodyJson.toString())
-                            if (reply.isNotBlank()) {
-                                fullLog.add("\n**${model.displayName}**：$reply")
-                            }
-                        } catch (e: Exception) {
-                            fullLog.add("\n**${model.displayName}**: " + localizedText("（请求失败: ", "(request failed: ") + (e.message?.take(50) ?: "unknown") + ")")
+                            val body = buildGroupTurnJson(model.modelId, model.displayName, userMsg, history, round == 1)
+                            val reply = callUpstream(provider, model, body)
+                            "\n**${model.displayName}**：$reply"
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            "\n**${model.displayName}**: " + localizedText("（请求失败）", "(request failed)")
                         }
                     }
                 }
             }
-
-            futures.forEach { it.join() }
+            fullLog.addAll(replies.awaitAll())
         }
 
         // ===== 总结者 =====
@@ -138,18 +130,20 @@ object GroupChatManager {
                         })
                         put("max_tokens", JsonPrimitive(600))
                         put("temperature", JsonPrimitive(0.5))
-                    }.toString()
-                    val (summary, _) = callUpstream(sumProvider, summaryBody)
+                    }
+                    val summary = callUpstream(sumProvider, sumModel, summaryBody)
                     if (summary.isNotBlank()) {
                         fullLog.add("")
                         fullLog.add("---")
                         fullLog.add(localizedText("## 总结报告", "## Summary report"))
                         fullLog.add(summary)
                     }
-                } catch (e: Exception) {
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
                     fullLog.add("")
                     fullLog.add("---")
-                    fullLog.add(localizedText("## 总结失败: ", "## Summary failed: ") + (e.message?.take(100) ?: "unknown"))
+                    fullLog.add(localizedText("## 总结失败", "## Summary failed"))
                 }
             }
         }
@@ -197,55 +191,12 @@ object GroupChatManager {
 
     // ============ 上游调用 ============
 
-    private suspend fun callUpstream(
-        provider: com.qtwl.gateway.data.model.Provider,
-        bodyJson: String
-    ): Pair<String, String> {
-        val client = okhttp3.OkHttpClient.Builder()
-            .connectTimeout(15000L, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .readTimeout(60000L, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .build()
-
-        val url = (provider.chatPath ?: "/v1/chat/completions").run {
-            if (startsWith("/")) this else "/$this"
+    private suspend fun callUpstream(provider: Provider, model: AiModel, body: JsonObject): String =
+        ProviderRateLimiter.withPermit(provider.id) {
+            requestAssistantCompletion(
+                provider, model, body,
+                retries = GatewayForegroundService.getSameModelRetry(),
+                rateLimitWaitMs = GatewayForegroundService.getRateLimitRetryDelayMs(),
+            ).text
         }
-        val resolvedUrl = "${provider.resolvedBaseUrl.trimEnd('/')}${url}"
-
-        val req = okhttp3.Request.Builder()
-            .url(resolvedUrl)
-            .header("Authorization", "Bearer ${provider.apiKey}")
-            .header("Content-Type", "application/json")
-            .post(bodyJson.toByteArray().toRequestBody(DEFAULT_CT))
-            .build()
-
-        val resp = client.newCall(req).execute()
-        val bodyStr = resp.body?.string() ?: "{}"
-        resp.close()
-
-        val content: String = try {
-            val root = json.parseToJsonElement(bodyStr).jsonObject
-            choicesContentOrNull(root) ?: root["content"]?.jsonPrimitive?.content ?: ""
-        } catch (e: Exception) {
-            println("GroupChat JSON解析失败, status=${resp.code}, body=${bodyStr.take(200)}, error=${e.message}")
-            ""
-        }
-
-        return content to bodyStr
-    }
-
-    private fun choicesContentOrNull(obj: JsonObject): String? {
-        val choices = obj["choices"]?.jsonArray ?: return null
-        for (choiceRaw in choices) {
-            try {
-                val choice = choiceRaw.jsonObject
-                // method 1: choices[].message.content
-                choice["message"]?.jsonObject?.get("content")?.jsonPrimitive?.content?.let { return it }
-                // method 2: choices[].delta.content (streaming)
-                choice["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.content?.let { return it }
-            } catch (e: Exception) {
-                // skip malformed choice
-            }
-        }
-        return null
-    }
 }

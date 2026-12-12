@@ -65,8 +65,8 @@ internal object OpenAiStreamCompat {
         val firstChoice = choices.firstOrNull()?.jsonObject
             ?: throw IllegalArgumentException("Upstream JSON response contains no choices")
         val message = firstChoice["message"]?.jsonObject
-        val content = message?.get("content").toText()
-            .ifBlank { firstChoice["text"].toText() }
+        val content = textContent(message?.get("content"))
+            .ifBlank { textContent(firstChoice["text"]) }
         // ★ Bug 修复 v3.18.23-p1：tool_calls-only 响应（content 为空）是函数调用的合法形态，
         //   旧代码直接抛异常 → 触发故障转移 → 函数调用在"上游忽略stream"场景必失败。
         val toolCalls = message?.get("tool_calls") as? JsonArray
@@ -116,16 +116,13 @@ internal object OpenAiStreamCompat {
         }.toByteArray(Charsets.UTF_8)
     }
 
-    private fun JsonElement?.toText(): String {
-        if (this == null || this is JsonNull) return ""
-        if (this is JsonPrimitive) return contentOrNull.orEmpty()
-        if (this is JsonArray) {
-            return mapNotNull { part ->
+    fun textContent(content: JsonElement?): String {
+        if (content == null || content is JsonNull) return ""
+        if (content is JsonPrimitive) return content.contentOrNull.orEmpty()
+        if (content is JsonArray) {
+            return content.mapNotNull { part ->
                 val obj = part as? JsonObject ?: return@mapNotNull null
-                when (obj["type"]?.jsonPrimitive?.contentOrNull) {
-                    "text", "output_text" -> obj["text"]?.jsonPrimitive?.contentOrNull
-                    else -> obj["text"]?.jsonPrimitive?.contentOrNull
-                }
+                (obj["text"] as? JsonPrimitive)?.contentOrNull
             }.filter { it.isNotBlank() }.joinToString("\n")
         }
         return ""
