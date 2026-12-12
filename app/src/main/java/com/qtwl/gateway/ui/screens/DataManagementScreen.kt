@@ -2268,7 +2268,7 @@ private fun AddEditRoutingRuleDialog(
                         value = targetModelKey,
                         onValueChange = { targetModelKey = it },
                         label = { Text(localizedText("目标模型 routeKey", "Target model routeKey")) },
-                        placeholder = { Text("providerId:modelId") },
+                        placeholder = { Text("providerId::modelId") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -2278,10 +2278,10 @@ private fun AddEditRoutingRuleDialog(
                         LazyColumn(modifier = Modifier.heightIn(max = 120.dp)) {
                             items(models) { model ->
                                     Text(
-                                    "${model.providerId}:${model.modelId} (${model.displayName})",
+                                    "${model.routeKey} (${model.displayName})",
                                     style = MaterialTheme.typography.labelSmall,
                                     modifier = Modifier.fillMaxWidth().clickable {
-                                        targetModelKey = "${model.providerId}:${model.modelId}"
+                                        targetModelKey = model.routeKey
                                     }.padding(vertical = 2.dp),
                                     color = MaterialTheme.colorScheme.primary
                                 )

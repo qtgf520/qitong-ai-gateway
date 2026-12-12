@@ -1,5 +1,6 @@
 package com.qtwl.gateway.gateway
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -173,6 +174,8 @@ object KeyPoolManager {
                 attempt++
                 val resp: Response = try {
                     withContext(Dispatchers.IO) { client.newCall(build(key)).execute() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     lastError = e
                     markFailure(providerId, key, 0)

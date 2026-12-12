@@ -54,11 +54,12 @@ object RoutingRuleManager {
         path: String,
         modelId: String,
         apiKey: String,
-        providerId: Long
+        providerId: Long,
+        rawModelId: String? = null,
     ): RoutingRule? {
         val rules = getEnabledRules(database)
         for (rule in rules) {
-            if (matchSingleRule(rule, path, modelId, apiKey, providerId)) {
+            if (matchSingleRule(rule, path, modelId, apiKey, providerId, rawModelId)) {
                 return rule
             }
         }
@@ -68,21 +69,22 @@ object RoutingRuleManager {
     /**
      * 判断单条规则是否匹配
      */
-    private fun matchSingleRule(
+    internal fun matchSingleRule(
         rule: RoutingRule,
         path: String,
         modelId: String,
         apiKey: String,
-        providerId: Long
+        providerId: Long,
+        rawModelId: String? = null,
     ): Boolean {
         // 路径匹配（空=不匹配）
         if (rule.pathPattern.isNotBlank() && !path.contains(rule.pathPattern, ignoreCase = true)) {
             return false
         }
         // 模型名匹配（支持 * 通配符）
-        if (rule.modelPattern.isNotBlank()) {
-            if (!matchWildcard(modelId, rule.modelPattern)) return false
-        }
+        if (rule.modelPattern.isNotBlank() && !matchWildcard(modelId, rule.modelPattern) &&
+            (rawModelId == null || !matchWildcard(rawModelId, rule.modelPattern))
+        ) return false
         // API密钥前缀匹配
         if (rule.apiKeyPattern.isNotBlank() && !apiKey.startsWith(rule.apiKeyPattern)) {
             return false
@@ -100,11 +102,8 @@ object RoutingRuleManager {
     private fun matchWildcard(text: String, pattern: String): Boolean {
         if (pattern == "*") return true
         if (!pattern.contains("*")) return text.equals(pattern, ignoreCase = true)
-        // 转义正则，* → .*
-        val regex = pattern
-            .replace(".", "\\.")
-            .replace("*", ".*")
-            .toRegex(RegexOption.IGNORE_CASE)
+        // 只有星号是通配符。模型名中的 +、[ 等都是普通字符。
+        val regex = pattern.split('*').joinToString(".*") { Regex.escape(it) }.toRegex(RegexOption.IGNORE_CASE)
         return regex.matches(text)
     }
 }
