@@ -1,8 +1,42 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-12-04
+> 最后更新：2026-12-12
 ---
+## 🔄 v3.18.43（正式发布）
+> 主题：**修「打开管理」爆闪** + 通知栏改成与 APP 自身网关通知同款样式
+
+### 🐞 「打开管理」一直爆闪 —— 三个根因全部铲掉
+上一版点开网页管理页后画面不停闪、完全没法用，这次从根上改掉：
+
+| # | 真根因 | 修法 |
+|---|---|---|
+| ① | `AndroidView` 的 `factory` 里写了 `webView = this`（**Compose state**）→ 写 state 触发重组 → `AndroidView` 重新执行 factory → 反复重建 WebView → 爆闪 | WebView 引用改用**普通 holder 类**（`class WvHolder { var wv }` + `remember`）承载，`update = { }` 留空，**factory/update 内不写任何 state** |
+| ② | `onPageFinished` 的兜底 `reload()` **没有次数上限**，只要有一次 token 判定不一致就无限 reload | `reload` 最多 1 次（`AtomicInteger.compareAndSet(0,1)`），另加 `injectedOnce` 二次保险 |
+| ③ | `shouldInterceptRequest` 拦主文档的做法与真实页面导航**互相干扰** | **彻底删掉拦截**，改用 `loadDataWithBaseURL(本站 origin, 引导页)` —— 全流程只导航一次 |
+
+- **附带修掉一个隐藏抖动**：进度条原先用 `if (progress in 1..99)` 条件插入，进度条一出现/消失就改变 `Column` 的 slot 结构，会让后面的 `AndroidView` 被当新节点重建。现改为**恒定占位 `Box` + 动态高度**（4dp / 0dp），slot 永不变。
+- **新增资源释放**：`DisposableEffect` 在退出页面时 `stopLoading → about:blank → removeAllViews → destroy`，杜绝内存泄漏与再次进入重复加载。
+
+### 🔔 通知栏改为「跟 APP 一样」的同步样式
+- **小图标与本机网关通知完全统一**（`ic_menu_share`），不再是另一套
+- **标题**：`🟢 线上网关 · 站点名 · 模型名`（离线用 ⚪ + 「离线」）
+- **正文分节**（与本机通知同一套视觉语言）：
+  ```
+  端口18080 · 已运行 · v1.318.9 · 运行 3h
+  📊 当前会话  在途 2 个请求
+  📈 当前模型  glm-4.6
+  🌐 地址  gw.example.com
+  ──────────
+  🟢 A站 · glm-4.6 · 在途2
+  ⚪ B站 · 离线
+  ```
+- 多站点时用 `──────────` 分隔后逐行列出，每站带 🟢/⚪ 指示灯、当前模型、在途请求数
+- **内容不变不重建**（`lastTitle`/`lastBody` 比对），避免通知栏自己闪
+- 通知可展开大文本（BigTextStyle）+ 状态类别 + 锁屏可见（`VISIBILITY_PUBLIC`）
+
+---
+
 ## 🔄 v3.18.42（正式发布）
 > 主题：**远程站点升级为「网页管理」入口** — 一点直进线上后台、免登录、站点可展开、通知栏按站显示
 

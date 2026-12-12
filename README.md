@@ -9,7 +9,7 @@
 > Recommended: Uninstall old version OR clear app data → Install new version → Import backup.
 
 > **包名 / Package：** `com.qtwl.gateway`  
-> **最新版本 / Latest：** v3.18.38 (versionCode=227)  
+> **最新版本 / Latest：** v3.18.43 (versionCode=232)  
 > **开源协议 / License：** Apache 2.0  
 > **语言 / Languages：** 🌐 15 languages (CN/EN/JP/KR/FR/DE/ES/RU/PT/VN/TH/AR/HI/ID)
 > **官方QQ群 / QQ Group：** [1007488535](https://qm.qq.com/q/1007488535) 💬
@@ -179,6 +179,11 @@ See [CHANGELOG.md](CHANGELOG.md) for full changelog.
 
 | Version | Key Features |
 |:--------|:-------------|
+| **v3.18.43** | 🌐 **修「打开管理」爆闪 + 通知栏对齐 APP 样式** — 爆闪三根因全铲：①`AndroidView` factory 里写 Compose state 致反复重建（改普通 holder 类）、②`onPageFinished` 兜底 reload 无上限（`compareAndSet` 限 1 次）、③`shouldInterceptRequest` 拦截与真实导航互扰（改 `loadDataWithBaseURL` 单次导航）；附带修进度条条件插入改恒定 slot + `DisposableEffect` 释放 WebView。通知栏改 APP 同款：`🟢 线上网关 · 站点 · 模型` 标题 + 📊在途/📈当前模型/🌐地址分节 + 多站点逐行灯标，小图标统一 `ic_menu_share`，内容不变不重建。双轨 v3.18.43 / v3.18.43-29（vC=232） |
+| **v3.18.42** | 🌐 **远程站点「打开管理」直进线上后台（免登录）** — 点站点直接 WebView 打开线上完整管理页并注入 `qt_token`/`qt_user`/`qt_role` 免登录；站点可展开/收起显示独立原生面板；通知栏支持按站固定显示。双轨 v3.18.42 / v3.18.42-28（vC=231） |
+| **v3.18.41** | 🐛 **修远程登录闪退 + 同步假成功 + 3 个接口契约错** — `RemoteSite` 漏 `@Serializable` 致登录后写盘崩（补注解+全面 runCatching）；`syncNow` 丢弃 `ensureDir`/`writeFile` 的 Boolean 致假成功（拆 pushOnly/pullOnly 逐级校验）；按 Docker 源码纠正服务商/模型开关与同步路由；新增一键登录、通知栏线上状态、上传拉取独立按钮。双轨 v3.18.41 / v3.18.41-27（vC=230） |
+| **v3.18.40** | ⚡ **对齐线上稳定性内核 7 项 + 多设备远程同步 + 远程登录操控** — 新增 KeyPoolManager（多 key 轮转 + 429/401/403/402/5xx 分级冷却 + 指数退避）与 ProviderRateLimiter（并发名额 + 60 分钟环形 RPM 窗，`limits_enforced` 默认关）；WebDAV/SFTP/FTP 多设备同步（删除需审批 + 人类可读台账 + 自动实时同步）；测速间隔改 11 档下拉（5~240 分钟）。双轨 v3.18.40 / v3.18.40-26（vC=229） |
+| **v3.18.39** | 🐛 **恢复 131 处 emoji + 修底部导航串页 + 测速榜实时同步** — 去 emoji 时被抹成空串的 131 处图标精确找回；底部导航点右半区跳下一格的 `floor(idx+0.5)` 判定改为轻点 `toInt()`；排行榜改用 Room Flow 响应式监听。双轨 v3.18.39 / v3.18.39-25（vC=228） |
 | **v3.18.38** | 🔴 **崩溃修复（CME）+ /health 版本号修复** — 修复网关进程反复被杀根因：`cleanupExpiredSessions` 遍历 `mutableMapOf` 会话缓存时被 Ktor 请求线程并发写入抛 `ConcurrentModificationException`（11-27/11-28 各崩一次），现三个会话容器换 `ConcurrentHashMap` + 快照遍历 + runCatching 兜底；`GatewayScheduler.recentlyUsedModelKeys` 补 synchronized、`preheatTime` 补 @Volatile；`/health` 不再硬编码 3.7.4，改读真实 versionName。双轨 v3.18.38 / v3.18.38-24（vC=227） |
 | **v3.18.37** | 🔧 **后台测速引擎重构 + 安卓7~最新闪退加固** — 修复「打开 APP 才测速」根因：测速循环从 ViewModel 迁至常驻前台服务（新增 PipelineSpeedRunner 独立引擎），UI 关闭后仍按配置间隔（5分钟~4小时）持续后台循环，首页排行榜/进度/倒计时零改动照常显示；开启 Core Library Desugaring（java.time/stream 兼容 Android 7/API 24-25，修复老系统 NoSuchMethodError 崩溃）。双轨 v3.18.37 / v3.18.37-23（vC=226） |
 | **v3.18.36** | 🔧 **崩溃修复 + Toast 置顶 + Android 版本适配** — 修复 ForegroundServiceDidNotStartInTimeException 崩溃（Android 15 前台服务 5 秒超时，startForeground 失败不再误标 initialized + ContextCompat 启动兜底）；Toast 不再被底部玻璃导航盖住（置顶显示）；createNotificationChannel 加 API 26+ 保护适配 Android 6~最新。双轨 v3.18.36 / v3.18.36-22（vC=225） |
