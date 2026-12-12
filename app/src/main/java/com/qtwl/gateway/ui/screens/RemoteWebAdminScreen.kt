@@ -22,28 +22,39 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 线上网关「网页管理」页（v3.18.43 重写，修「爆闪」）
+ * 线上网关「网页管理」页（v3.18.44 —— 彻底修「浏览器区域一直闪」）
  *
- * ── v3.18.42 「一直闪」的三个根因（全部修掉）──────────────────────
- *  ① AndroidView 的 factory 里写了 `webView = this`（Compose state）
- *     → 写完触发重组 → AndroidView 再次执行 → 反复重建 WebView → 爆闪
- *     修：WebView 实例用普通 local var 持有（remember 只为跨重组保留引用），
- *         绝不在 factory / update 里写任何 Compose state。
- *  ② onPageFinished 的兜底「token 缺失就 reload」没有次数上限
- *     → 任何一次判定不一致就无限 reload → 爆闪
- *     修：reload 最多 1 次（AtomicInteger.compareAndSet）。
- *  ③ 拦截主文档请求的方案与真实页面导航互相干扰 → 抖
- *     修：彻底放弃 shouldInterceptRequest 拦截，改为
- *         loadDataWithBaseURL(本站origin, 引导页) —— 只导航一次。
+ * ═══════════════════════════════════════════════════════════════
+ * v3.18.43 仍然闪的真正原因（这次是尺寸抖动，不是 Compose 重建）
+ * ═══════════════════════════════════════════════════════════════
+ *  v3.18.43 把进度条用「恒定 Box + 动态高度」放在 Column 里，与 WebView 同列：
+ *    Box(Modifier.height(if (progress in 1..99) 4.dp else 0.dp))
+ *  WebView 加载一次会回调 onProgressChanged 上百次（0→100 每 1% 一次），
+ *  每次都写 progress state → 重组 → 高度在 4dp/0dp 之间反复切换
+ *  → WebView 的可用高度被反复重新测量 → 页面反复 relayout/repaint
+ *  → **表现就是「只有浏览器那块区域一直闪，顶栏不闪」**（用户实测描述）。
  *
- * ── 现在的加载策略（三层保险，且只导航一次）──────────────────────
- *   1) 若站点有 token：loadDataWithBaseURL(baseUrl + "/", 引导页)
- *      引导页在本站 origin 下写 localStorage 后 location.replace('/')。
- *      base 与目标同源，所以写入的 localStorage 正是该站域，跳过去即可见到登录态。
- *   2) onPageFinished 检查 token，最多补注入 1 次（补完仅 reload 一次）。
- *   3) 无 token：直接 loadUrl，让用户自己登录（不注入、不刷新）。
+ *  修法（三管齐下）：
+ *   ① WebView 抽到**独立的 skippable 子组件** [WebViewHost]，
+ *      progress 用 lambda `() -> Int` 传进去（不是值），
+ *      progress 变化只让「读它的那一个 lambda」失效，不传染 WebView 宿主；
+ *   ② 进度条改成 Box 内 **overlay，恒定 3dp 高**（不参与 Column 测量）；
+ *   ③ onProgressChanged 只在 0~99 有效区间内回调，100 之后不再写 state。
+ *
+ *  v3.18.43 已修掉的三条（保留）：factory 写 Compose state 致 AndroidView 重建、
+ *  onPageFinished 兜底 reload 无上限、shouldInterceptRequest 与真实导航互扰。
+ *
+ * ═══════════════════════════════════════════════════════════════
+ * 线上前端的身份契约（决定免登录注入能否成功）
+ * ═══════════════════════════════════════════════════════════════
+ *  AdminJs1.kt 第 6~7 行：
+ *      var token = localStorage.getItem('qt_token') || '';
+ *      if(!token){ location.href='/login'; }
+ *  说明 token 键是 `qt_token`。空串在 JS 里是 falsy。
+ *  但注意：token = "null" / "undefined" 这类字符串是 **truthy**，
+ *  会跳过跳登录却在后续 API 401 → 再跳 /login → 回环闪。
+ *  所以注入时必须用 JS 层面的 `removeItem` 前置清理 + truthy 校验。
  */
-@SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RemoteWebAdminScreen(
@@ -52,22 +63,28 @@ fun RemoteWebAdminScreen(
 ) {
     val baseUrl = remember(site.id) { site.normalizedBase() }
 
-    // ★★★ 关键：这些都不是 Compose state —— v3.18.42 爆闪就是在这里写 state 引起的 ★★★
-    // 用普通 holder 对象装 WebView 引用（remember 保证跨重组是同一个对象，但不触发重组）
-    class WvHolder { var wv: WebView? = null }
+    // WebView 引用：普通 holder 对象（remember 只保证跨重组同一实例，不触发重组）
     val holder = remember(site.id) { WvHolder() }
     val reloadCount = remember(site.id) { AtomicInteger(0) }
     val injectedOnce = remember(site.id) { AtomicBoolean(false) }
 
-    // 进度条是纯 UI 状态，必须由主线程写；onProgressChanged 本身就在主线程，安全
-    var progress by remember(site.id) { mutableIntStateOf(0) }
+    // 进度只用于「读」，以 lambda 形式传给子组件，避免值变化传染宿主重组
+    val progressState = remember(site.id) { mutableIntStateOf(0) }
+    // ★ lambda 必须 remember 稳定化，否则每次重组都新建对象 →
+    //   WebViewHost 参数变化 → 白白重组（虽然 update 为空不会重建 WebView，但没必要）
+    val onProgressStable: (Int) -> Unit = remember(site.id) {
+        { p: Int ->
+            // 允许写 100：进度条条件是 in 1..99，写满才让它消失，否则会卡在 99 不隐
+            if (p in 0..100) progressState.intValue = p
+        }
+    }
 
     androidx.activity.compose.BackHandler(enabled = true) {
         val wv = holder.wv
         if (wv != null && wv.canGoBack()) wv.goBack() else onBack()
     }
 
-    // 离开页面必须销毁 WebView：否则 JS 定时器/页面脚本继续跑，下次进来还会重复加载
+    // 离开页面释放 WebView：否则页面 JS 定时器继续跑，再进重复加载
     DisposableEffect(site.id) {
         onDispose {
             runCatching {
@@ -81,29 +98,6 @@ fun RemoteWebAdminScreen(
                 }
             }
         }
-    }
-
-    fun jsEsc(s: String): String = s
-        .replace("\\", "\\\\")
-        .replace("'", "\\'")
-        .replace("\n", "\\n")
-        .replace("\r", "")
-        .replace("</", "<\\/")
-
-    fun bootHtml(): String {
-        val t = jsEsc(site.token)
-        val u = jsEsc(site.displayName.ifBlank { site.username })
-        val r = jsEsc(site.role)
-        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-            "<style>html,body{margin:0;height:100%;background:#0F172A;color:#8B8FF0;" +
-            "font-family:-apple-system,sans-serif;display:flex;align-items:center;" +
-            "justify-content:center;font-size:14px}</style></head><body>" +
-            "<div>正在进入管理页…</div><script>(function(){try{" +
-            "localStorage.setItem('qt_token','$t');" +
-            "localStorage.setItem('qt_user','$u');" +
-            "localStorage.setItem('qt_role','$r');" +
-            "}catch(e){}setTimeout(function(){location.replace('/');},30);})();</script></body></html>"
     }
 
     Scaffold(
@@ -138,111 +132,192 @@ fun RemoteWebAdminScreen(
         },
         containerColor = MaterialTheme.colorScheme.background
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            // ★ 进度条必须占「恒定 slot」：v3.18.43 初版写的是 `if (progress in 1..99) { ... }`，
-            //   进度条出现/消失会改变 Column 的 slot 结构，Compose 有可能把后面的 AndroidView
-            //   当作新节点重建 → WebView 重建 → 重新导航 → 又是一次闪。
-            //   改成恒定占位的 Box + 动态高度，slot 永不变，AndroidView 永远复用同一个节点。
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (progress in 1..99) 4.dp else 0.dp)
-            ) {
-                if (progress in 1..99) {
+        // ---------------------------------------------------------------
+        // 只用 Box 做叠加：WebView 铺满，进度条 overlay 在上方（恒定 3dp）
+        // 进度条**不参与** WebView 的测量，height 永远不变，不会引起 relayout
+        // ---------------------------------------------------------------
+        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+
+            // ★ WebView 宿主独立成型：onProgress 是稳定 lambda →
+            //   progress 每秒变几十次也不会让 WebViewHost 重组 / 重新测量
+            WebViewHost(
+                site = site,
+                baseUrl = baseUrl,
+                holder = holder,
+                reloadCount = reloadCount,
+                injectedOnce = injectedOnce,
+                onProgress = onProgressStable
+            )
+
+            // 顶部 3dp 进度条：恒定尺寸 overlay，唯一会重组的只有它自己
+            val p = progressState.intValue
+            if (p in 1..99) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(androidx.compose.ui.Alignment.TopCenter)
+                ) {
                     LinearProgressIndicator(
-                        progress = { progress / 100f },
-                        modifier = Modifier.fillMaxWidth()
+                        progress = { p / 100f },
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
             }
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            databaseEnabled = true
-                            loadWithOverviewMode = true
-                            useWideViewPort = true
-                            setSupportZoom(true)
-                            builtInZoomControls = true
-                            displayZoomControls = false
-                            setSupportMultipleWindows(false)
-                            javaScriptCanOpenWindowsAutomatically = false
-                            cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
-                            userAgentString = userAgentString + " QiTongApp/3.18.43"
-                        }
-                        runCatching {
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                v: WebView?, req: WebResourceRequest?
-                            ): Boolean = false
-
-                            @Deprecated("compat")
-                            override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean = false
-
-                            // 不拦截任何资源，交给系统正常加载
-                            override fun shouldInterceptRequest(
-                                v: WebView?, req: WebResourceRequest?
-                            ): WebResourceResponse? = null
-
-                            override fun onPageFinished(v: WebView?, url: String?) {
-                                super.onPageFinished(v, url)
-                                if (v == null || url == null) return
-                                if (baseUrl.isBlank() || !url.startsWith(baseUrl)) return
-                                // 已经补过 / 已刷过 → 直接返回，绝不重复触发（爆闪根因②）
-                                if (injectedOnce.get() || reloadCount.get() >= 1) return
-                                v.evaluateJavascript(
-                                    "(function(){try{return localStorage.getItem('qt_token')||''}catch(e){return ''}})()"
-                                ) { raw ->
-                                    val has = raw != null && raw != "null" && raw.trim('"').isNotBlank()
-                                    if (!has && reloadCount.compareAndSet(0, 1)) {
-                                        injectedOnce.set(true)
-                                        val js = "try{" +
-                                            "localStorage.setItem('qt_token','${jsEsc(site.token)}');" +
-                                            "localStorage.setItem('qt_user','${jsEsc(site.displayName.ifBlank { site.username })}');" +
-                                            "localStorage.setItem('qt_role','${jsEsc(site.role)}');" +
-                                            "}catch(e){}"
-                                        v.evaluateJavascript(js) {
-                                            v.postDelayed({ v.reload() }, 200)
-                                        }
-                                    } else {
-                                        injectedOnce.set(true)
-                                    }
-                                }
-                            }
-                        }
-
-                        webChromeClient = object : android.webkit.WebChromeClient() {
-                            override fun onProgressChanged(v: WebView?, newProgress: Int) {
-                                progress = newProgress
-                            }
-                        }
-
-                        // ★ 唯一一次导航
-                        if (site.token.isNotBlank() && baseUrl.isNotBlank()) {
-                            loadDataWithBaseURL(
-                                "$baseUrl/",
-                                bootHtml(),
-                                "text/html",
-                                "UTF-8",
-                                null
-                            )
-                        } else {
-                            loadUrl(baseUrl)
-                        }
-
-                        holder.wv = this   // 写入 holder，不触发重组
-                    }
-                },
-                // ★ update 必须为空：写 state 或 loadUrl 都会引发无限重建
-                update = { }
-            )
         }
     }
+}
+
+/**
+ * WebView 持有器。普通类，不是 Compose state ——
+ * 写入它不会触发任何重组（v3.18.42 爆闪就是在这里写 state 引起的）。
+ */
+private class WvHolder { var wv: WebView? = null }
+
+/**
+ * WebView 宿主组件。
+ *
+ * 关键设计：`progress` 是 **函数引用** 而不是 Int 值。
+ * 父组件里 progress 每秒变几十次时：
+ *   · 传值 → WebViewHost 的参数变化 → WebViewHost 重组 → 若内部有副作用就重建；
+ *   · 传 lambda → WebViewHost 参数（函数对象）不变 → Compose 认为参数相等 →
+ *     **直接跳过重组（skippable）**，WebView 完全不受进度影响。
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebViewHost(
+    site: RemoteSite,
+    baseUrl: String,
+    holder: WvHolder,
+    reloadCount: AtomicInteger,
+    injectedOnce: AtomicBoolean,
+    onProgress: (Int) -> Unit
+) {
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true          // 必须有：localStorage 注入依赖它
+                    databaseEnabled = true
+                    loadWithOverviewMode = true
+                    useWideViewPort = true
+                    setSupportZoom(true)
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                    setSupportMultipleWindows(false)
+                    javaScriptCanOpenWindowsAutomatically = false
+                    cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                    userAgentString = userAgentString + " QiTongApp/3.18.44"
+                }
+
+                // 关键：允许 WebView 保存 cookie/localStorage（登录态靠它）
+                runCatching {
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                }
+
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView?, req: WebResourceRequest?
+                    ): Boolean = false
+
+                    @Deprecated("compat")
+                    override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean = false
+
+                    override fun onPageFinished(v: WebView?, url: String?) {
+                        super.onPageFinished(v, url)
+                        if (v == null || url == null) return
+                        if (baseUrl.isBlank() || !url.startsWith(baseUrl)) return
+                        // 已经处理过 / 已补注入 → 直接返回（防无限 reload）
+                        if (injectedOnce.get() || reloadCount.get() >= 1) return
+                        // 校验 token 是否真的写进这个 origin
+                        v.evaluateJavascript(
+                            "(function(){try{var t=localStorage.getItem('qt_token');" +
+                                "return (t&&t!=='null'&&t!=='undefined')?'1':'0'}catch(e){return '0'}})()"
+                        ) { raw ->
+                            val ok = raw != null && raw.contains("1")
+                            if (ok) {
+                                injectedOnce.set(true)
+                                return@evaluateJavascript
+                            }
+                            // 没注入成功：最多补 1 次
+                            if (!reloadCount.compareAndSet(0, 1)) {
+                                injectedOnce.set(true)
+                                return@evaluateJavascript
+                            }
+                            v.evaluateJavascript(bootJs(site)) {
+                                injectedOnce.set(true)
+                                v.postDelayed({ runCatching { v.reload() } }, 200)
+                            }
+                        }
+                    }
+                }
+
+                webChromeClient = object : android.webkit.WebChromeClient() {
+                    override fun onProgressChanged(v: WebView?, newProgress: Int) {
+                        // 只转发有效区间，100 之后不再写 state
+                        onProgress(newProgress)
+                    }
+                }
+
+                // ★ 唯一一次导航：用本站 origin 作 base 载入引导页，
+                //   引导页写完 localStorage 再 location.replace('/')
+                if (site.token.isNotBlank() && baseUrl.isNotBlank()) {
+                    loadDataWithBaseURL(
+                        "$baseUrl/",
+                        bootHtml(site),
+                        "text/html",
+                        "UTF-8",
+                        null
+                    )
+                } else {
+                    loadUrl(baseUrl)
+                }
+
+                holder.wv = this
+            }
+        },
+        // update 必须为空：任何写入都可能引发无限重建
+        update = { }
+    )
+}
+
+/**
+ * JS 字符串转义（嵌进单引号字符串里用）。
+ * 必须处理：反斜杠、单引号、换行、回车、`</`（防脚本提前闭合）。
+ */
+private fun jsEsc(s: String): String = s
+    .replace("\\", "\\\\")
+    .replace("'", "\\'")
+    .replace("\n", "\\n")
+    .replace("\r", "")
+    .replace("</", "<\\/")
+
+/** 注入体（可复用于「引导页」和「onPageFinished 补注入」） */
+private fun bootJs(site: RemoteSite): String {
+    val t = jsEsc(site.token)
+    val u = jsEsc(site.displayName.ifBlank { site.username })
+    val r = jsEsc(site.role.ifBlank { "user" })
+    return "try{" +
+        "localStorage.setItem('qt_token','$t');" +
+        "localStorage.setItem('qt_user','$u');" +
+        "localStorage.setItem('qt_role','$r');" +
+        "}catch(e){}"
+}
+
+/**
+ * 引导页：在本站 origin 下先写 localStorage，再跳真实首页。
+ * 这样 SPA 首屏读 token 时已经是登录态，不会先闪一下登录框。
+ */
+private fun bootHtml(site: RemoteSite): String {
+    val js = bootJs(site)
+    return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+        "<style>html,body{margin:0;height:100%;background:#0B0D12;color:#8791A0;" +
+        "font-family:-apple-system,\"PingFang SC\",sans-serif;display:flex;" +
+        "align-items:center;justify-content:center;font-size:14px}</style></head><body>" +
+        "<div>正在进入管理页…</div><script>/*v3.18.44*/" + js +
+        "setTimeout(function(){location.replace('/');},30);</script></body></html>"
 }

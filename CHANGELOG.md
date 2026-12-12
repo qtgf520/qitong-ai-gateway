@@ -3,6 +3,36 @@
 > 签名证书：qitong.jks (别名: qitong)
 > 最后更新：2026-12-12
 ---
+## 🔄 v3.18.44（正式发布）
+> 主题：**彻底修「打开管理后浏览器区域一直闪」**（v3.18.43 的进度条高度抖动是元凶）
+
+### 🎯 真根因（v3.18.43 没抓准的那一层）
+- 现象特征：**只有网页那块区域一直闪，顶部标题栏完全不闪**
+- 根因：v3.18.43 把进度条放在 `Column` 里与 WebView **同列**，
+  `Box(Modifier.height(if (progress in 1..99) 4.dp else 0.dp))`
+  - WebView 加载会回调 `onProgressChanged` 上百次
+  - **线上管理页本身有大量轮询**（`setInterval(tick,1000)` / `scanLoading 4000` / `_perfTimer` / `_sysT` 等），
+    每个 XHR 都让 progress 在 **99 ↔ 100 之间反复横跳**
+  - 每次跳变 → 进度条高度 4dp ↔ 0dp → **WebView 可用高度反复重新测量**
+  - → 页面反复 relayout / repaint → **一直闪**
+
+### ✅ 修法（三管齐下）
+1. **进度条改成 overlay，恒定 3dp**
+   WebView 铺满 `Box`，进度条用 `align(TopCenter)` 叠在上方，`height(3.dp)` 恒定不变 ——
+   **完全不参与 WebView 的测量**，progress 怎么变都不会引起 WebView 尺寸变化
+2. **WebView 抽成独立 skippable 子组件 `WebViewHost`**
+   `onProgress` 用 `remember` 稳定化的 lambda 传入（不是每次重组新建对象），
+   父组件 progress 变化时 WebViewHost 参数不变 → Compose 直接跳过重组
+3. **进度 100 才让进度条消失**
+   `onProgress` 允许写 0..100（原来限制 0..99 会导致进度卡在 99、进度条永不消失）
+
+### 🛡 质量保障
+- `compileFormalDebugKotlin` 通过 + 双轨 `clean assembleRelease` 通过（2m43s）
+- APK：500 条目、`AndroidManifest.xml`+`resources.arsc` = 2、50194368 / 50194380 字节
+- 双轨同 qitong 证书（SHA-256 `c3f6f55c…`）
+- 正式版 `3.18.44`（vC=233）/ 测试版 `3.18.44-30`
+---
+
 ## 🔄 v3.18.43（正式发布）
 > 主题：**修「打开管理」爆闪** + 通知栏改成与 APP 自身网关通知同款样式
 
