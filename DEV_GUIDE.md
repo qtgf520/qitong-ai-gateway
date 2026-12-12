@@ -412,6 +412,8 @@ echo "terminal-ok"
 | v3.18.41 | **远程 Docker 登录一成功 APP 就闪退** | `@Serializable` 数据类漏写注解：`RemoteSite` 有 `@Serializable` 但登录走 `upsertSite()` → `json.encodeToString(list)` 时运行时抛 `SerializationException`，协程未捕获 → 进程崩 | ① **凡是要被 `json.encodeToString` 的数据类，类型声明上一行必须有 `@Serializable`**，编译期不报错但运行时必崩；② 序列化落盘一律 `runCatching` 包裹；③ Compose 里所有 `scope.launch{}` 涉及 IO/序列化的，统一 `try/catch(Throwable)/finally`，`busy` 在 finally 复位 |
 | v3.18.41 | **远程同步提示「提交成功」但远端目录始终是空的（假成功）** | `syncNow()` 丢弃了 `fs.ensureDir()` / `fs.writeFile()` 的 `Boolean` 返回值，建目录与写文件失败都继续往下走，最后无条件 `SyncResult(ok=true)` | **凡返回 Boolean 的 IO 操作必须逐个判 `if (!x) return 失败`**；把「上传」「拉取」拆成独立方法各自报真实结果（含字节数），禁止最后统一写死 ok=true |
 | v3.18.41 | **远程服务商/模型开关点了没反应** | 按想象写了不存在的接口：`/api/providers/{id}/toggle`（线上无此端点）、`/api/models/toggle` 传 `providerId+modelId`（线上只认数字 `id`）、`/api/models/sync/{providerId}`（真实为 `/api/providers/{id}/sync`） | **调线上接口前必须去 Docker 源码（docker-qitong-111/src/main/kotlin/.../Main.kt）grep 真实路由**，确认路径 + body 字段名；服务商开关要走 `POST /api/providers` 提交完整字段（只改 isEnabled），否则会把 name/baseUrl 写空 |
+| v3.18.42 | **WebView 的 `shouldInterceptRequest` 里改 Compose state 会闪退** | 该方法在 WebView 的**后台线程**回调，而 `mutableStateOf` 必须在主线程写（Compose 快照系统非线程安全） | 在 `shouldInterceptRequest` / `onPageStarted` 等 WebView 回调里只允许用线程安全容器（`AtomicBoolean`/`AtomicInteger`/`@Volatile`），**绝不碰 mutableStateOf**；需要更新 UI 就 `view.post{}` 或换 Atomic 后在 Compose 侧读 |
+| v3.18.42 | **WebView 免登录注入：直接 `loadUrl` 再 `evaluateJavascript` 会先闪一下登录框** | SPA 首屏 JS 立刻读 `localStorage`，此时 token 还没写进去 → 判定未登录 → 显示登录页，随后注入再刷新才进得去，用户看到两次跳转 | 用 `shouldInterceptRequest` 拦**首个主文档 GET（isForMainFrame 且非静态资源）**，返回一个极小的引导页 `localStorage.setItem(...); location.replace('/')`，先写凭证再跳真实首页，只有一次加载；同时保留 onPageFinished 的 token 检查作为兜底 |
 
 ### 10.5 版本 / 发布 / Git
 

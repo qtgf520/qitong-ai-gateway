@@ -12,6 +12,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,6 +62,8 @@ fun RemoteSitesScreen(
     var loading by remember { mutableStateOf(false) }
     var quickBusy by remember { mutableStateOf(false) }
     var remoteStatus by remember { mutableStateOf<RemoteClient.RemoteStatus?>(null) }
+    // ★ v3.18.42「打开」= 直接进入该站网页管理
+    var webSite by remember { mutableStateOf<RemoteSite?>(null) }
 
     fun reload() { sites = client.loadSites() }
 
@@ -285,22 +291,46 @@ fun RemoteSitesScreen(
                                     Icon(Icons.Default.Edit, contentDescription = localizedText("填写账号密码", "Enter credentials"))
                                 }
                             } else {
-                                TextButton(onClick = { loadRemote(site) }) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                // ★ v3.18.42：打开 = 直接进入该站的网页管理（免登录）
+                                Button(
+                                    onClick = { webSite = site },
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text(localizedText("打开", "Open"))
+                                    Text(localizedText("打开管理", "Open admin"))
+                                }
+                                TextButton(onClick = {
+                                    // 展开/收起该站的原生面板（状态/服务商/模型）
+                                    if (activeId == site.id) {
+                                        activeId = ""
+                                    } else {
+                                        loadRemote(site)
+                                    }
+                                }) {
+                                    Icon(
+                                        if (activeId == site.id) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = null, modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(2.dp))
+                                    Text(localizedText("展开", "Expand"))
                                 }
                                 TextButton(onClick = {
                                     scope.launch {
-                                        client.logout(site)
-                                        reload()
-                                        if (activeId == site.id) {
-                                            activeId = ""
-                                            remoteProviders = emptyList()
-                                            remoteModels = emptyList()
-                                            remoteStats = emptyMap()
+                                        try {
+                                            client.logout(site)
+                                            reload()
+                                            if (activeId == site.id) {
+                                                activeId = ""
+                                                remoteProviders = emptyList()
+                                                remoteModels = emptyList()
+                                                remoteStats = emptyMap()
+                                                remoteStatus = null
+                                            }
+                                            statusText = localizedText("已退出 ${site.name}", "Signed out of ${site.name}")
+                                        } catch (e: Throwable) {
+                                            statusText = "❌ " + (e.message ?: e.javaClass.simpleName)
                                         }
-                                        statusText = localizedText("已退出 ${site.name}", "Signed out of ${site.name}")
                                     }
                                 }) {
                                     Icon(Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -344,7 +374,7 @@ fun RemoteSitesScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    // ★ v3.18.41 实时状态卡（在线/版本/当前模型/运行时长）
+                    // ★ v3.18.42 实时状态卡（在线/版本/当前模型/运行时长）
                     remoteStatus?.let { st ->
                         item {
                             Card(colors = CardDefaults.cardColors(
@@ -365,6 +395,33 @@ fun RemoteSitesScreen(
                                             )
                                             Text("在途 ${st.inflightCount}", style = MaterialTheme.typography.labelSmall)
                                         }
+                                    }
+                                    // ★ v3.18.42 通知栏固定显示该站
+                                    val pinned = RemoteStatusSync.getPinnedSiteId() == active.id
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            localizedText("通知栏显示本站状态", "Show this site in notifications"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Switch(
+                                            checked = pinned,
+                                            onCheckedChange = { on ->
+                                                RemoteStatusSync.setPinnedSiteId(if (on) active.id else "")
+                                                if (on && !RemoteStatusSync.isEnabled()) {
+                                                    RemoteStatusSync.setEnabled(true)
+                                                    statusText = localizedText("✅ 已开启通知栏并固定本站", "✅ Pinned to notifications")
+                                                } else {
+                                                    statusText = if (on)
+                                                        localizedText("✅ 通知栏已固定本站", "✅ Pinned")
+                                                    else localizedText("通知栏改回显示全部站点", "Showing all sites")
+                                                }
+                                                scope.launch {
+                                                    try { RemoteStatusSync.tick() } catch (_: Throwable) {}
+                                                }
+                                            },
+                                            modifier = Modifier.height(24.dp)
+                                        )
                                     }
                                 }
                             }
@@ -501,6 +558,12 @@ fun RemoteSitesScreen(
             onSaved = { reload(); showAdd = false; editing = null },
             onStatus = { statusText = it }
         )
+    }
+
+    // ---------- ★ v3.18.42 网页管理（免登录注入）----------
+    webSite?.let { ws ->
+        androidx.activity.compose.BackHandler { webSite = null }
+        RemoteWebAdminScreen(site = ws, onBack = { webSite = null })
     }
 }
 

@@ -36,6 +36,7 @@ object RemoteStatusSync {
     private const val KEY_INTERVAL = "remote_status_interval_sec"
     private const val KEY_LAST_AT = "remote_status_last_at"
     private const val KEY_LAST_TEXT = "remote_status_last_text"
+    private const val KEY_PINNED_SITE = "remote_status_pinned_site"
     private const val NOTIF_ID = 2002
     private const val CHANNEL_ID = "qitong_remote_status"
 
@@ -62,6 +63,14 @@ object RemoteStatusSync {
     fun getLastText(context: Context = GatewayApplication.getInstance()): String =
         prefs(context).getString(KEY_LAST_TEXT, "") ?: ""
 
+    // ★ v3.18.42 指定要显示的站点（空 = 全部已登录站点）
+    fun getPinnedSiteId(context: Context = GatewayApplication.getInstance()): String =
+        prefs(context).getString(KEY_PINNED_SITE, "") ?: ""
+
+    fun setPinnedSiteId(id: String, context: Context = GatewayApplication.getInstance()) {
+        prefs(context).edit().putString(KEY_PINNED_SITE, id).apply()
+    }
+
     fun getLastAt(context: Context = GatewayApplication.getInstance()): Long =
         prefs(context).getLong(KEY_LAST_AT, 0L)
 
@@ -86,7 +95,12 @@ object RemoteStatusSync {
     /** 一轮：拉所有已登录站点状态 → 拼文案 → 刷通知 */
     suspend fun tick(context: Context = GatewayApplication.getInstance()) {
         val client = RemoteClient(context)
-        val sites = client.loadSites().filter { it.isLoggedIn() }
+        val pinned = getPinnedSiteId(context)
+        var sites = client.loadSites().filter { it.isLoggedIn() }
+        // ★ v3.18.42 若指定了某站，只显示该站
+        if (pinned.isNotBlank()) {
+            sites = sites.filter { it.id == pinned }
+        }
         if (sites.isEmpty()) {
             cancelNotification(context)
             return
