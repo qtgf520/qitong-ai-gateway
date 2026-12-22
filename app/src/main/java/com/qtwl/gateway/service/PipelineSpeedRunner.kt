@@ -2,7 +2,6 @@ package com.qtwl.gateway.service
 
 import com.qtwl.gateway.data.db.AppDatabase
 import com.qtwl.gateway.data.model.routeKey
-import com.qtwl.gateway.gateway.GatewayScheduler
 import com.qtwl.gateway.utils.ModelSpeedTester
 import com.qtwl.gateway.utils.PipelineStatusMark
 import com.qtwl.gateway.ui.viewmodel.PipelineTestItem
@@ -12,7 +11,6 @@ import com.qtwl.gateway.ui.viewmodel._pipelineRunning
 import com.qtwl.gateway.ui.viewmodel._pipelineCountdown
 import com.qtwl.gateway.ui.viewmodel._pipelineRoundTotal
 import com.qtwl.gateway.ui.viewmodel._pipelineRoundDone
-import com.qtwl.gateway.ui.viewmodel.savePipelineCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,27 +51,32 @@ object PipelineSpeedRunner {
 
     private val speedTester = ModelSpeedTester()
 
-    /** 排行榜唯一口径（引擎侧）：实测成功 → 新增未测 → 失败 → 待测，同桶按耗时 */
+    /**
+     * 排行榜唯一口径（引擎侧）
+     *
+     * ★ v3.18.50：桶内排序键换成 score。
+     *   score = TTFT + 生成1000tok耗时×0.008 + 抖动×0.5（见 SpeedMetrics.computeScore）
+     *   这个数才真正代表「用户体感快慢」：首字快、吐字快、不抖。
+     *   旧的 latencyMs 只是总耗时，一个首字 3 秒但总耗时 4 秒的模型，
+     *   会排在一个首字 200ms 但总耗时 5 秒的模型前面 —— 明显不合理。
+     *
+     *   score 为 0（未测）时退化为 latencyMs，再退化到 Long.MAX，保证未测项永远排最后。
+     */
     private val rankComparator = Comparator<PipelineTestItem> { a, b ->
         val ba = PipelineStatusMark.rankBucket(a.status)
         val bb = PipelineStatusMark.rankBucket(b.status)
         if (ba != bb) ba - bb else {
-            val la = if (a.latencyMs <= 0L) Long.MAX_VALUE else a.latencyMs
-            val lb = if (b.latencyMs <= 0L) Long.MAX_VALUE else b.latencyMs
-            la.compareTo(lb)
+            val sa = if (a.score > 0.0) a.score else if (a.latencyMs > 0L) a.latencyMs.toDouble() else Double.MAX_VALUE
+            val sb = if (b.score > 0.0) b.score else if (b.latencyMs > 0L) b.latencyMs.toDouble() else Double.MAX_VALUE
+            sa.compareTo(sb)
         }
     }
 
     /** 测完一个就发布一次：调度顺序 + 缓存。绝不等到整轮结束。 */
     private fun publishRanking(items: List<PipelineTestItem>) {
-        val ranked = items
-            .filter { PipelineStatusMark.isUsable(it.status) }
-            .sortedWith(rankComparator)
-            .map { it.selectionKey }
-        // 全部失败时也要给出顺序（否则调度无候选）—— 用完整列表兜底
-        GatewayScheduler.pipelineSortedModelKeys =
-            ranked.ifEmpty { items.map { it.selectionKey } }
-        savePipelineCache(items)
+        // ★ v3.18.50：统一走 publishRankingToScheduler（全项目唯一排序+写入点），
+        //   不再自己排序、不再自己写 GatewayScheduler —— 消除与 ViewModel 的竞态双写。
+        com.qtwl.gateway.ui.viewmodel.publishRankingToScheduler(items)
     }
 
     @Synchronized
@@ -117,14 +120,33 @@ object PipelineSpeedRunner {
                     // 本轮先发布一次（保证刚加的模型立刻能参与调度）
                     publishRanking(_pipelineStatus.value)
 
-                    // ── 本轮顺序：第一轮按插入顺序全测；之后优先补测没有耗时的 ──
+                    // ── 本轮顺序 ──
+                    // ★ v3.18.50 修正：旧逻辑 `sortedBy { if (lat<=0) Long.MAX else lat }`
+                    //   是把「已测快的」排前面、未测的排最后 —— 结果第二轮开始永远在重复测
+                    //   已经测过的模型，新加的模型（lat=0）被扔到队尾，可能整轮都轮不上。
+                    //   用户加完模型看不到它的数据，体感就是「测速没反应」。
+                    //
+                    //   正确语义：**未测的优先补测**（它们没有数据，最该先拿到基线），
+                    //   已测的按 score 从慢到快排（先复测最差的，帮它自证或降级）。
                     val sortedList = if (firstRound) enabledList
                     else {
-                        val speedMap = _pipelineStatus.value.associate { it.selectionKey to it.latencyMs }
-                        enabledList.sortedBy { m ->
-                            val lat = speedMap[m.routeKey] ?: 0L
-                            if (lat <= 0L) Long.MAX_VALUE else lat
-                        }
+                        val itemMap = _pipelineStatus.value.associateBy { it.selectionKey }
+                        enabledList.sortedWith(Comparator { m1, m2 ->
+                            val i1 = itemMap[m1.routeKey]
+                            val i2 = itemMap[m2.routeKey]
+                            val untested1 = i1 == null || i1.ttftMs <= 0L
+                            val untested2 = i2 == null || i2.ttftMs <= 0L
+                            if (untested1 != untested2) {
+                                // 未测的排前面
+                                if (untested1) -1 else 1
+                            } else {
+                                // 都未测：按插入顺序（保持稳定）
+                                // 都已测：score 大的（更慢）先复测
+                                val s1 = i1?.score ?: 0.0
+                                val s2 = i2?.score ?: 0.0
+                                s2.compareTo(s1)
+                            }
+                        })
                     }
 
                     var roundDone = 0
@@ -167,21 +189,34 @@ object PipelineSpeedRunner {
                         }
 
                         // ── 三指标测速（串行，避免把上游打爆）──
+                        // ★ v3.18.50：走新版多轮采样测速器（warmup + 3 轮 + 真实 token + 抖动）
                         var success = false
                         var latency = 0L
                         var ttft = 0L
                         var tps = 0.0
+                        var jitter = 0L
+                        var samples = 0
+                        var score = 0.0
                         var errorMsg = ""
+                        var tokenSource = ""
                         try {
                             withContext(Dispatchers.IO) {
                                 val resolvedUrl = provider.resolvedBaseUrl.trimEnd('/')
                                 val metrics = speedTester.measure(
-                                    model.modelId, resolvedUrl, provider.apiKey, provider.chatPath
+                                    modelId = model.modelId,
+                                    baseUrl = resolvedUrl,
+                                    apiKey = provider.apiKey,
+                                    chatPath = provider.chatPath,
                                 )
                                 ttft = metrics.ttftMs
                                 latency = metrics.totalMs
                                 tps = metrics.tps
-                                if (metrics.ttftMs >= 0) success = true else errorMsg = "测速失败"
+                                jitter = metrics.jitterMs
+                                samples = metrics.samples
+                                score = metrics.score
+                                tokenSource = metrics.tokenSource
+                                if (metrics.isSuccess) success = true
+                                else errorMsg = metrics.errorMessage.ifBlank { "测速失败" }
                             }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -210,21 +245,37 @@ object PipelineSpeedRunner {
                             }
                         }
 
-                        // ── 回写结果（成功带 TTFT/TPS/总耗时，UI 直接正则解析）──
+                        // ── 回写结果 ──
+                        // ★ v3.18.50：指标写结构化字段；status 只保留人可读的纯文本，
+                        //   UI 不再用正则从字符串里刨数字（那种做法一改格式就白屏）。
                         val rl = _pipelineStatus.value.toMutableList()
                         val idx3 = rl.indexOfFirst { it.selectionKey == model.routeKey }
                         if (idx3 >= 0) {
                             rl[idx3] = if (success) {
                                 rl[idx3].copy(
                                     status = PipelineStatusMark.OK +
-                                        "TTFT=${ttft}ms TPS=${"%.1f".format(tps)} ${latency}ms",
+                                        "TTFT=${ttft}ms · ${"%.1f".format(tps)} tok/s · ${latency}ms",
                                     latencyMs = latency,
+                                    ttftMs = ttft,
+                                    tps = tps,
+                                    jitterMs = jitter,
+                                    samples = samples,
+                                    score = score,
+                                    measuredAt = System.currentTimeMillis(),
+                                    errorMessage = "",
                                     isCurrent = false
                                 )
                             } else {
                                 rl[idx3].copy(
                                     status = PipelineStatusMark.FAIL + errorMsg.ifBlank { "测速失败" },
                                     latencyMs = 0L,
+                                    ttftMs = 0L,
+                                    tps = 0.0,
+                                    jitterMs = 0L,
+                                    samples = 0,
+                                    score = 0.0,
+                                    measuredAt = System.currentTimeMillis(),
+                                    errorMessage = errorMsg,
                                     isCurrent = false
                                 )
                             }
@@ -238,6 +289,10 @@ object PipelineSpeedRunner {
                     }
 
                     // ── 一轮结束：整理为排行榜顺序 ──
+                    // ★ v3.18.50：排序口径统一由 publishRankingToScheduler 决定（按 score），
+                    //   这里不再自己 sortedWith(rankComparator)，避免「引擎一套、UI 一套」。
+                    //   publishRanking 内部会写缓存，而缓存读回来的就是排序后的顺序，
+                    //   所以这里直接用同一个比较器保持一致即可。
                     val sorted = _pipelineStatus.value.sortedWith(rankComparator)
                     _pipelineStatus.value = sorted
                     publishRanking(sorted)

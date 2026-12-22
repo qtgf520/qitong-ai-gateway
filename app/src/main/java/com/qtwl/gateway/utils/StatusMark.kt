@@ -73,8 +73,12 @@ object PipelineStatusMark {
      * 直接写进 GatewayScheduler.pipelineSortedModelKeys 拿去调度 —— 一调就失败。
      * 这就是「排行榜有问题」的真因。
      *
-     * 现在统一为三桶：0=测速成功 → 1=测速失败 → 2=未测/待测。
-     * 同桶内再按 latencyMs 升序（未测桶 latencyMs 全是 0，顺序由插入顺序决定，稳定）。
+     * 现在统一为四桶：0=测速成功 → 1=新增未测 → 2=测速失败 → 3=其它（等待/测试中）。
+     * 同桶内再按 latencyMs 升序。
+     *
+     * ★ v3.18.50：桶内排序键从 latencyMs 换成 **score**（综合评分），
+     *   因为 latencyMs 只是总耗时，看不出「首字快不快、稳不稳」。
+     *   调度器要的是"用户体感最快"，score 才是那个数。
      */
     fun rankBucket(status: String): Int = when {
         isOk(status) -> 0

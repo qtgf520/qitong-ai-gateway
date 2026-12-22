@@ -926,34 +926,49 @@ Text(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     // 第三行：测速指标 + 状态
+                                    // ★ v3.18.50：直接读结构化字段（ttftMs/tps/score/jitter），
+                                    //   不再用三条正则从 status 字符串里刨数字。
+                                    //   旧做法一旦文案微调就整行空白，是「测速数据看不到」的隐患。
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        val statusText = item.status
-                                        val isError = PipelineStatusMark.isFail(statusText)
-                                        val isSuccess = PipelineStatusMark.isOk(statusText)
-                                        if (isSuccess) {
-                                            // 提取 TTFT/TPS 数字
-                                            val ttftMatch = Regex("TTFT=(\\d+)ms").find(statusText)
-                                            val tpsMatch = Regex("TPS=([\\d.]+)").find(statusText)
-                                            val latencyMatch = Regex("(\\d+)ms$").find(statusText)
-                                            if (ttftMatch != null) {
-                                                Text("⚡ ${ttftMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                Spacer(modifier = Modifier.width(8.dp))
+                                        val isError = PipelineStatusMark.isFail(item.status)
+                                        val isSuccess = PipelineStatusMark.isOk(item.status)
+                                        if (isSuccess && item.hasMetrics) {
+                                            MetricChip("⚡", "${item.ttftMs}ms", "首字延迟")
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            if (item.tps > 0.0) {
+                                                MetricChip("🚀", "%.1f".format(item.tps), "tok/s")
+                                                Spacer(modifier = Modifier.width(6.dp))
                                             }
-                                            if (tpsMatch != null) {
-                                                Text("🚀 ${tpsMatch.groupValues[1]} tok/s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                            }
-                                            if (latencyMatch != null) {
-                                                Text("⏱ ${latencyMatch.groupValues[1]}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            MetricChip("⏱", "${item.latencyMs}ms", "总耗时")
+                                            // 抖动：只有多轮采样且差值明显时才显示，避免占位噪音
+                                            if (item.samples > 1 && item.jitterMs > 0L) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                val jitterColor = when {
+                                                    item.jitterMs > 1500 -> Error
+                                                    item.jitterMs > 600 -> Warning
+                                                    else -> Online
+                                                }
+                                                Text(
+                                                    "±${item.jitterMs}ms",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = jitterColor
+                                                )
                                             }
                                             Spacer(modifier = Modifier.weight(1f))
                                             Icon(imageVector = AppIcons.get("check_circle"), contentDescription = null, tint = Online, modifier = Modifier.size(14.dp))
                                         } else if (isError) {
-                                            Spacer(modifier = Modifier.weight(1f))
+                                            Text(
+                                                localizeRuntimeText(PipelineStatusMark.strip(item.status)),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Error,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
                                             Icon(imageVector = AppIcons.get("error"), contentDescription = localizedText("不可用", "Unavailable"), tint = Error, modifier = Modifier.size(14.dp))
                                         } else {
                                             Spacer(modifier = Modifier.weight(1f))
-                                            Text(localizeRuntimeText(PipelineStatusMark.strip(statusText)), style = MaterialTheme.typography.labelSmall,
+                                            Text(localizeRuntimeText(PipelineStatusMark.strip(item.status)), style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
@@ -2163,6 +2178,12 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
     var selectMode by remember { mutableStateOf(false) }
     val selectedKeys = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     var showGroupDialog by remember { mutableStateOf(false) }
+    // ★ v3.18.50：编辑态 + 删除确认态 + 组名输入
+    //   editingGroupName 非空表示「正在编辑该组」（此时组名锁定不可改，避免改名后成员丢失）；
+    //   pendingDeleteGroup 非空表示「正在确认删除该组」。
+    var editingGroupName by remember { mutableStateOf("") }
+    var pendingDeleteGroup by remember { mutableStateOf<com.qtwl.gateway.data.model.ModelGroup?>(null) }
+    var groupNameInput by remember { mutableStateOf("") }
     // 已存在的组（用于顶部快捷管理）
     var groupsVersion by remember { mutableStateOf(0) }
     val groups = remember(groupsVersion) { com.qtwl.gateway.data.model.ModelGroupStore.all() }
@@ -2320,34 +2341,43 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                 }
                 if (groups.isNotEmpty()) {
                     Text(
-                        localizedText("已有模型组（点击可移除）", "Existing groups (tap to remove)"),
+                        localizedText("已有模型组（点击展开查看成员）", "Existing groups (tap to expand)"),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-// 避免使用 FlowRow（ExperimentalLayoutApi，不同 compose 版本稳定性不一），
-                    // 直接用 Column + 每行一个 Chip，行为确定、零编译风险。
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    // ★ v3.18.50 重写：从「点击 Chip 直接删」改成**可展开列表行**
+                    //
+                    // 用户原话：「没有编辑 没有单独删除 能不能做成列表那种
+                    //            点击展开 有哪些模型，然后 后面有删除和编辑按钮」
+                    //
+                    // 旧实现的三个问题：
+                    //   ① 点击 = 直接删除，没有确认 —— 手滑就没了，且不可撤销；
+                    //   ② 完全没有编辑入口，改成员只能删了重建；
+                    //   ③ Chip 上只有「组名 (数量)」，看不到组里到底是谁。
+                    //
+                    // 新结构（每行一个 Card）：
+                    //   ┌────────────────────────────────────┐
+                    //   │ ● ai001          5 个模型   编辑 删除│  ← 标题行，整行可点击展开
+                    //   ├────────────────────────────────────┤
+                    //   │  ⚡ p1-gpt-4o      在线 320ms      │  ← 展开后：成员列表（含实时状态）
+                    //   │  ⚡ p2-claude      在线 890ms      │
+                    //   └────────────────────────────────────┘
+                    //   删除走二次确认对话框，编辑复用建组对话框（预填名字与成员）。
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         groups.forEach { g ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                FilterChip(
-                                    selected = false,
-                                    onClick = {
-                                        if (g.name.isNotBlank()) {
-                                            com.qtwl.gateway.data.model.ModelGroupStore.remove(g.name)
-                                            groupsVersion++
-                                        }
-                                    },
-                                    label = {
-                                        Text(
-                                            "${g.name} (${g.routeKeys.size})" +
-                                                if (g.enabled) "" else localizedText(" · 已禁用", " · off")
-                                        )
-                                    }
-                                )
-                            }
+                            ModelGroupRow(
+                                group = g,
+                                models = models,
+                                onEdit = {
+                                    // 预填组名 + 预勾选成员，进入编辑态
+                                    editingGroupName = g.name
+                                    groupNameInput = g.name
+                                    selectedKeys.clear()
+                                    g.routeKeys.forEach { selectedKeys[it] = true }
+                                    showGroupDialog = true
+                                },
+                                onDelete = { pendingDeleteGroup = g },
+                            )
                         }
                     }
                 }
@@ -2608,66 +2638,129 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
         )
     }
     // ══════════════════════════════════════════════════════════════════
-    // ★ v3.18.48 建组对话框
+    // ★ v3.18.50 建组 / 编辑组对话框
     //
-    // 校验：
-    //   · 组名不能空、不能与已有组重名（大小写不敏感）
-    //   · 组名不能等于已存在的模型别名 / 路由键 / 裸 modelId，
-    //     否则调用时会与模型撞车（resolve 的优先级虽然保住了组，
-    //     但用户会更困惑「为什么我填 ai001 结果跑了别的模型」）
-    //   · 至少选 1 个模型（按钮已 disabled，这里再兜一层）
+    // 与旧版的差别：
+    //   · 支持**编辑态**：editingGroupName 非空时标题变「编辑模型组」，
+    //     组名输入框锁定（改组名等于换 key，会让客户端配置失效，宁可让用户删了重建）。
+    //   · 组名输入提到外层 groupNameInput，供「编辑」按钮预填。
+    //   · 底部列出「组内模型」现在支持**就地移除**（点 × 直接取消勾选），
+    //     不用回到长列表里翻找。
+    //
+    // 校验规则保持不变：
+    //   · 组名不能空、不能与已有组重名（编辑时排除自身）
+    //   · 组名不能等于已存在的模型别名 / 路由键 / 裸 modelId
+    //   · 至少选 1 个模型
     // ══════════════════════════════════════════════════════════════════
     if (showGroupDialog) {
-        var groupName by remember { mutableStateOf("") }
+        val isEditing = editingGroupName.isNotBlank()
         val takenNames = remember(groupsVersion) {
             models.flatMap { listOf(it.customAlias.trim(), it.modelId, it.routeKey) }
                 .filter { it.isNotBlank() }.toSet()
         }
-        val trimmed = groupName.trim()
+        val trimmed = groupNameInput.trim()
         val error = when {
             trimmed.isEmpty() -> localizedText("请填写组名，例如 ai001", "Enter a group name, e.g. ai001")
-            com.qtwl.gateway.data.model.ModelGroupStore.nameTaken(trimmed) ->
-                localizedText("该组名已被占用", "Name already used by another group")
-            takenNames.contains(trimmed) ->
+            com.qtwl.gateway.data.model.ModelGroupStore.nameTaken(
+                trimmed,
+                excludeName = editingGroupName.ifBlank { null }
+            ) -> localizedText("该组名已被占用", "Name already used by another group")
+            // 编辑态下组名不变，无需再做「与模型撞名」的检查
+            !isEditing && takenNames.contains(trimmed) ->
                 localizedText("该名称与已有模型/别名冲突，请换一个", "Conflicts with an existing model or alias")
             else -> ""
         }
+        val memberModels = models.filter { selectedKeys[it.routeKey] == true }
         AlertDialog(
-            onDismissRequest = { showGroupDialog = false },
-            title = { Text(localizedText("新建模型组", "New model group")) },
+            onDismissRequest = {
+                showGroupDialog = false
+                editingGroupName = ""
+            },
+            title = {
+                Text(
+                    if (isEditing) localizedText("编辑模型组 · $editingGroupName", "Edit group · $editingGroupName")
+                    else localizedText("新建模型组", "New model group")
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
-                        value = groupName,
-                        onValueChange = { groupName = it },
+                        value = groupNameInput,
+                        onValueChange = { if (!isEditing) groupNameInput = it },
                         label = { Text(localizedText("组名（调用时填这个）", "Group name (use as model)")) },
                         placeholder = { Text("ai001") },
                         singleLine = true,
+                        readOnly = isEditing,
+                        enabled = !isEditing,
                         isError = error.isNotEmpty() && trimmed.isNotEmpty(),
                         supportingText = {
                             Text(
                                 if (error.isNotEmpty()) error
+                                else if (isEditing) localizedText(
+                                    "组名不可修改（改组名会让已接入的客户端配置失效）。如需换名请删除后重建。",
+                                    "Name is locked (renaming breaks clients). Delete and recreate to rename."
+                                )
                                 else localizedText(
-                                    "调用时 model=\"${trimmed.ifBlank { "ai001" }}\" 只在该组的 ${selectedKeys.count { it.value }} 个模型里跑",
-                                    "model=\"${trimmed.ifBlank { "ai001" }}\" will only use these ${selectedKeys.count { it.value }} models"
+                                    "调用时 model=\"${trimmed.ifBlank { "ai001" }}\" 只在该组的 ${memberModels.size} 个模型里跑",
+                                    "model=\"${trimmed.ifBlank { "ai001" }}\" will only use these ${memberModels.size} models"
                                 ),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    // 列出已选模型，让用户确认范围
-                    Text(
-                        localizedText("组内模型：", "Members:"),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        models.filter { selectedKeys[it.routeKey] == true }.forEach { m ->
+                    // 组内成员：可就地移除
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            localizedText("组内模型（${memberModels.size}）", "Members (${memberModels.size})"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (memberModels.isEmpty()) {
                             Text(
-                                "· ${m.customAlias.ifBlank { m.displayName }} (${m.routeKey})",
-                                style = MaterialTheme.typography.bodySmall,
+                                localizedText("请在下方列表勾选", "Tick models in the list below"),
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                    // 成员可滚动的容器（组可能很大，避免对话框撑爆）
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        memberModels.forEach { m ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "· ${m.customAlias.ifBlank { m.displayName }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { selectedKeys[m.routeKey] = false },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Clear,
+                                        contentDescription = localizedText("移出该组", "Remove from group"),
+                                        tint = Error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -2675,7 +2768,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
             confirmButton = {
                 Button(
                     onClick = {
-                        val keys = models.filter { selectedKeys[it.routeKey] == true }.map { it.routeKey }
+                        val keys = memberModels.map { it.routeKey }
                         if (trimmed.isNotEmpty() && keys.isNotEmpty() && error.isEmpty()) {
                             com.qtwl.gateway.data.model.ModelGroupStore.upsert(
                                 com.qtwl.gateway.data.model.ModelGroup(
@@ -2688,24 +2781,317 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                             selectMode = false
                             selectedKeys.clear()
                             showGroupDialog = false
+                            val savedMsg = if (isEditing) "已更新模型组 $trimmed" else "已创建模型组 $trimmed"
+                            editingGroupName = ""
                             android.widget.Toast.makeText(
                                 context,
-                                localizeRuntimeText("已创建模型组 $trimmed"),
+                                localizeRuntimeText(savedMsg),
                                 android.widget.Toast.LENGTH_SHORT
-                            ).show()
+                            ).apply {
+                                setGravity(android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL, 0, 400)
+                            }.show()
                         }
                     },
                     enabled = error.isEmpty() && selectedKeys.any { it.value }
                 ) {
-                    Text(localizedText("保存", "Save"))
+                    Text(if (isEditing) localizedText("保存修改", "Save") else localizedText("保存", "Save"))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showGroupDialog = false }) { Text(localizedText("取消", "Cancel")) }
+                TextButton(onClick = {
+                    showGroupDialog = false
+                    // 从编辑态退出时清空预勾选，避免污染下一次新建
+                    if (isEditing) {
+                        editingGroupName = ""
+                        groupNameInput = ""
+                        selectedKeys.clear()
+                    }
+                }) { Text(localizedText("取消", "Cancel")) }
+            }
+        )
+    }
+
+    // ★ v3.18.50：删除组二次确认
+    //   旧版点 Chip 即删，无任何提示也无从恢复。删除组是不可逆操作（组配置直接丢弃），
+    //   必须让用户确认，并在对话框里明确「删了不影响模型本身，只是不再有这个组名可调」。
+    pendingDeleteGroup?.let { g ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteGroup = null },
+            title = { Text(localizedText("删除模型组", "Delete group")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        localizedText(
+                            "确定删除模型组「${g.name}」吗？",
+                            "Delete model group \"${g.name}\"?"
+                        ),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        localizedText(
+                            "· 该组包含 ${g.routeKeys.size} 个模型\n· 只删除这个组名，模型本身不受影响\n· 删除后调用 model=\"${g.name}\" 会返回 404\n· 此操作不可撤销",
+                            "· Contains ${g.routeKeys.size} models\n· Only the group is removed; models stay intact\n· model=\"${g.name}\" will return 404 afterwards\n· This cannot be undone"
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        com.qtwl.gateway.data.model.ModelGroupStore.remove(g.name)
+                        groupsVersion++
+                        pendingDeleteGroup = null
+                        // 若删的正是正在编辑的组，退出编辑态
+                        if (editingGroupName.equals(g.name, ignoreCase = true)) {
+                            editingGroupName = ""
+                            groupNameInput = ""
+                            selectedKeys.clear()
+                            showGroupDialog = false
+                        }
+                        android.widget.Toast.makeText(
+                            context,
+                            localizeRuntimeText("已删除模型组 ${g.name}"),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).apply {
+                            setGravity(android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL, 0, 400)
+                        }.show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Error)
+                ) {
+                    Text(localizedText("删除", "Delete"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteGroup = null }) {
+                    Text(localizedText("取消", "Cancel"))
+                }
             }
         )
     }
 }
+/**
+ * ★ v3.18.50 新增：模型组列表行（可展开）
+ *
+ * 用户要的形态：「点击展开 有哪些模型，然后后面有删除和编辑按钮」
+ *
+ * 交互设计：
+ *   · 整行（标题区）可点击 → 展开/收起成员列表，右侧箭头跟着转
+ *   · 右侧常驻「编辑」「删除」两个图标按钮，不藏在滑动菜单里
+ *     （手机上一堆手势已经够多，明面上的按钮最不容易误操作）
+ *   · 展开后每个成员显示：名称 + 实时状态（在线/离线/待测）+ 延迟
+ *     数据直接从首页排行榜的 pipelineStatus 取，不额外发请求
+ *
+ * 为什么成员状态要显示：
+ *   用户点开组最想知道的其实是「这个组现在能不能用」。
+ *   如果只列名字，他还得自己回排行榜一个个对照。
+ */
+@Composable
+private fun ModelGroupRow(
+    group: com.qtwl.gateway.data.model.ModelGroup,
+    models: List<com.qtwl.gateway.data.model.AiModel>,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    // 组内成员解析：routeKeys → 实际模型对象（找不到说明模型被删了，标记为「已失效」）
+    val members = remember(group.routeKeys, models) {
+        val byKey = models.associateBy { it.routeKey }
+        group.routeKeys.map { key -> key to byKey[key] }
+    }
+    val effectiveCount = members.count { it.second != null }
+    // ⚠️ Canvas 的 draw lambda 不是 @Composable 上下文，不能在里面读 MaterialTheme，
+    //   必须在组合期先取色存到局部变量（否则报 "Composable invocations can only happen
+    //   from the context of a @Composable function"）。
+    val dotColor = when {
+        !group.enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+        effectiveCount > 0 -> Online
+        else -> Error
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Column {
+            // ── 标题行 ──
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 状态点：有效成员数 > 0 才有意义
+                Canvas(modifier = Modifier.size(8.dp)) {
+                    drawCircle(color = dotColor)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        group.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = buildString {
+                            append(
+                                localizedText(
+                                    "$effectiveCount 个模型",
+                                    "$effectiveCount models"
+                                )
+                            )
+                            if (effectiveCount < group.routeKeys.size) {
+                                append(
+                                    localizedText(
+                                        " · ${group.routeKeys.size - effectiveCount} 个已失效",
+                                        " · ${group.routeKeys.size - effectiveCount} invalid"
+                                    )
+                                )
+                            }
+                            if (!group.enabled) append(localizedText(" · 已禁用", " · off"))
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (effectiveCount == 0) Error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                // 编辑
+                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = localizedText("编辑模型组", "Edit group"),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                // 删除
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = localizedText("删除模型组", "Delete group"),
+                        tint = Error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                // 展开箭头
+                Icon(
+                    imageVector = AppIcons.get(if (expanded) "expand_less" else "expand_more"),
+                    contentDescription = if (expanded) localizedText("收起", "Collapse") else localizedText("展开", "Expand"),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+
+            // ── 展开区：成员列表 ──
+            if (expanded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 28.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    // 成员状态取自首页排行榜（同一份 pipelineStatus，零额外请求）
+                    val statusMap = remember {
+                        // 注意：这里不做 collectAsState，避免每个组各订阅一次；
+                        // 用当前快照即可（每次 recomposition 都会重新读，够实时）
+                        com.qtwl.gateway.ui.viewmodel._pipelineStatus.value.associateBy { it.selectionKey }
+                    }
+                    members.forEach { (key, model) ->
+                        if (model == null) {
+                            Text(
+                                "· ${com.qtwl.gateway.data.model.ModelRouteKey.modelIdOf(key)}" +
+                                    localizedText("（模型已删除）", " (deleted)"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Error.copy(alpha = 0.7f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            val item = statusMap[key]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "· ${model.customAlias.ifBlank { model.displayName }}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                // 状态标记
+                                val (label, color) = when {
+                                    item == null -> localizedText("待测", "Pending") to
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    PipelineStatusMark.isOk(item.status) -> localizedText("在线", "Online") to Online
+                                    PipelineStatusMark.isFail(item.status) -> localizedText("离线", "Offline") to Error
+                                    else -> localizedText("待测", "Pending") to
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                // 延迟：有实测指标才显示
+                                if (item != null && item.ttftMs > 0L) {
+                                    Text(
+                                        "${item.ttftMs}ms",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Surface(
+                                    color = color.copy(alpha = 0.15f),
+                                    shape = MaterialTheme.shapes.small
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = color,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * ★ v3.18.50 新增：单个测速指标小胶囊
+ *
+ * 用法：MetricChip("⚡", "320ms", "首字延迟")
+ *
+ * 为什么做组件而不是直接 Text：
+ *   首页排行榜每行要显示 3～4 个指标（TTFT/TPS/总耗时/抖动），
+ *   直接排 Text 会挤成一长条、小屏上互相压字。
+ *   做成固定视觉权重的小胶囊后，指标之间有明确边界，扫一眼就能对比。
+ */
+@Composable
+private fun MetricChip(icon: String, value: String, label: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.small
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "$icon $value",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @Composable
 private fun ModelCard(
     model: AiModel,

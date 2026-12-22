@@ -277,9 +277,18 @@ put("display_name", JsonPrimitive(displayName))
                         // 组名不出现的话用户根本没法在客户端里选到 ai001 这种组。
                         // owned_by 标记为 group，便于前端区分「组」与「真实模型」。
                         for (group in com.qtwl.gateway.data.model.ModelGroupStore.enabledGroups()) {
-                            // 组成员需在当前 key 的白名单可见范围内，否则不该暴露（暴露了也调不通）
-                            val visible = group.routeKeys.count { rk -> models.any { it.routeKey == rk } }
-                            if (visible <= 0) continue
+                            // ★★ v3.18.50 修复：组内成员全部失效时不再静默消失 ★★
+                            //
+                            // 旧逻辑 `if (visible <= 0) continue` 有两个坑：
+                            //   1. 用户把组里模型全删/全禁用后，组从 /v1/models 凭空消失，
+                            //      用户以为组丢了，实则是「不可用」；
+                            //   2. 排查「组为什么调不通」时列表里连组名都找不到，无从下手。
+                            // 现改为：只要组本身 enabled 就始终暴露，用 available / available_count
+                            // 标注真实可用性，display_name 追加上「（无可用成员）」提示。
+                            // 客户端据此可灰显；即便忽略标记硬调，也会拿到明确的 404/503。
+                            val availableCount = group.routeKeys.count { rk -> models.any { it.routeKey == rk } }
+                            val isAvailable = availableCount > 0
+                            val suffix = if (isAvailable) "" else "（无可用成员）"
                             modelList += buildJsonObject {
                                 put("id", JsonPrimitive(group.name))
                                 put("object", JsonPrimitive("model"))
@@ -287,8 +296,12 @@ put("display_name", JsonPrimitive(displayName))
                                 put("model_id", JsonPrimitive(group.name))
                                 put("raw_model_id", JsonPrimitive(group.name))
                                 put("provider_id", JsonPrimitive(0))
-                                put("display_name", JsonPrimitive("组 · ${group.name}"))
+                                put("display_name", JsonPrimitive("组 · ${group.name}$suffix"))
+                                // member_count 保留原语义 = 组内配置的成员总数（含失效），兼容旧客户端
                                 put("member_count", JsonPrimitive(group.routeKeys.size))
+                                // 以下为 v3.18.50 新增结构化可用性字段
+                                put("available", JsonPrimitive(isAvailable))
+                                put("available_count", JsonPrimitive(availableCount))
                             }
                         }
                         // ★★ 加入 qtai-sj 虚拟模型（第三方APP也能选）★★

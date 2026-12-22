@@ -91,10 +91,31 @@ data class PipelineTestItem(
     val providerId: Long = 0L,
     val status: String,
     val latencyMs: Long = 0,
-    val isCurrent: Boolean = false
+    val isCurrent: Boolean = false,
+    // ── ★ v3.18.50：结构化测速指标 ───────────────────────────────────
+    //   旧实现把 TTFT/TPS 拼进 status 字符串，UI 再用三条正则反解回来。
+    //   那是典型的「字符串当数据库」，一旦格式微调（多空格、单位改成 tok/s）
+    //   正则就失配，界面直接显示空白。现在指标独立存字段，UI 直接读。
+    /** 首字延迟（毫秒），0 表示未测 */
+    val ttftMs: Long = 0L,
+    /** 生成吞吐（tokens/秒），0 表示未测 */
+    val tps: Double = 0.0,
+    /** TTFT 抖动（毫秒），越小越稳定 */
+    val jitterMs: Long = 0L,
+    /** 有效采样轮数 */
+    val samples: Int = 0,
+    /** 综合评分（越小越好），0 表示未测 */
+    val score: Double = 0.0,
+    /** 上次测速时间戳，0 表示从未测 */
+    val measuredAt: Long = 0L,
+    /** 失败原因（成功时为空） */
+    val errorMessage: String = "",
 ) {
     val selectionKey: String
         get() = ModelRouteKey.encode(providerId, modelId)
+
+    /** 是否已有可用的实测指标 */
+    val hasMetrics: Boolean get() = measuredAt > 0L && ttftMs > 0L
 }
 
 internal val _pipelineStatus = MutableStateFlow<List<PipelineTestItem>>(emptyList())
@@ -373,7 +394,7 @@ internal fun savePipelineCache(items: List<PipelineTestItem>) {
     } catch (_: Exception) { }
 }
 
-/**  从 SharedPreferences 加载缓存的测速结果 */
+/** 从 SharedPreferences 加载缓存的测速结果 */
 private fun loadPipelineCache(): List<PipelineTestItem> {
     return try {
         val str = GatewayForegroundService.getGatewayConfig("pipeline_cache", "")
@@ -381,6 +402,45 @@ private fun loadPipelineCache(): List<PipelineTestItem> {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         json.decodeFromString<List<PipelineTestItem>>(str)
     } catch (_: Exception) { emptyList() }
+}
+
+/**
+ * ★ v3.18.50：排行榜写入调度器的**唯一入口**
+ *
+ * 为什么单独抽出来：
+ *   以前 ViewModel 的 publishRankingOrder 和引擎的 publishRanking
+ *   各写一份排序 + 各写一次 GatewayScheduler.pipelineSortedModelKeys。
+ *   两者跑在不同协程/线程，谁最后写谁生效 —— 用户看到「排名偶尔跳回旧顺序」。
+ *
+ * 排序口径（全项目唯一）：
+ *   桶：实测成功(0) → 新增未测(1) → 失败(2) → 其它(3)
+ *   桶内：score 升序（score 无效则退 latencyMs，再无效排最后）
+ *
+ * @synchronized 保证「排序 + 赋值 + 落缓存」是一个原子步骤，
+ * 不会出现 A 线程排好序刚赋值、B 线程又用旧数据覆盖的情况。
+ */
+@Synchronized
+internal fun publishRankingToScheduler(items: List<PipelineTestItem>) {
+    val sorted = items.sortedWith(
+        Comparator<PipelineTestItem> { a, b ->
+            val ba = PipelineStatusMark.rankBucket(a.status)
+            val bb = PipelineStatusMark.rankBucket(b.status)
+            if (ba != bb) ba - bb else {
+                val sa = if (a.score > 0.0) a.score
+                         else if (a.latencyMs > 0L) a.latencyMs.toDouble()
+                         else Double.MAX_VALUE
+                val sb = if (b.score > 0.0) b.score
+                         else if (b.latencyMs > 0L) b.latencyMs.toDouble()
+                         else Double.MAX_VALUE
+                sa.compareTo(sb)
+            }
+        }
+    )
+    // 只有「可参与调度」的才进候选表；全不可用时兜底给全量（避免调度器无候选）
+    val usable = sorted.filter { PipelineStatusMark.isUsable(it.status) }.map { it.selectionKey }
+    com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
+        usable.ifEmpty { sorted.map { it.selectionKey } }
+    savePipelineCache(sorted)
 }
 
 class GatewayViewModel(
@@ -538,22 +598,18 @@ class GatewayViewModel(
     }
 
     /**
-     * 统一发布排行榜给调度器（v3.18.48）
+     * 统一发布排行榜给调度器（v3.18.48 建立，v3.18.50 收归唯一入口）
      *
      * 旧代码在 4 个地方各写一份排序，口径不一致是「排行榜有问题」的根源。
-     * 现在全项目只走这一个函数。
+     * v3.18.50 进一步发现：本函数和 [PipelineSpeedRunner.publishRanking]
+     * **两处都会写** GatewayScheduler.pipelineSortedModelKeys，
+     * 而它们运行在不同线程（ViewModel 协程 / 引擎 IO 协程），
+     * 谁最后写谁生效 —— 典型的竞态。用户看到「排名偶尔跳回去」就是这个。
+     *
+     * 现在两者都只调顶层函数 [publishRankingToScheduler]，排序口径与写入点各只有一处。
      */
     internal fun publishRankingOrder(items: List<PipelineTestItem>) {
-        val ranked = items
-            .filter { PipelineStatusMark.isUsable(it.status) }
-            .sortedWith(
-                compareBy<PipelineTestItem> { PipelineStatusMark.rankBucket(it.status) }
-                    .thenBy { if (it.latencyMs <= 0L) Long.MAX_VALUE else it.latencyMs }
-            )
-            .map { it.selectionKey }
-        com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
-            ranked.ifEmpty { items.map { it.selectionKey } }
-        savePipelineCache(items)
+        publishRankingToScheduler(items)
     }
 
     // ==================== 网关服务状态 ====================
@@ -1767,6 +1823,8 @@ companion object {
                 database.providerDao().delete(provider)
                 // 同时删除该服务商下的所有模型
                 database.aiModelDao().deleteByProvider(provider.id)
+                // ★ v3.18.50：连带删除的模型必须同步从所有模型组里剪掉
+                pruneModelGroups()
                 _snackbarMessage.value = MessageMark.WARN + "服务商「${provider.name}」及关联模型已删除"
             } catch (e: Exception) {
                 _snackbarMessage.value = "删除失败: ${e.message}"
@@ -3246,10 +3304,40 @@ fun getDisplayModelName(model: AiModel): String {
         viewModelScope.launch {
             try {
                 database.aiModelDao().delete(model)
+                // ★ v3.18.50：模型被真正删除后，把组成员里指向它的 routeKey 剪掉，
+                //   否则组数据永久脏化（组内残留幽灵成员，/v1/models 的 available_count 一直偏低）。
+                //   注意必须用「全量模型表」而非「已启用模型表」：
+                //   用户临时禁用某模型/服务商不代表删除，用启用表剪枝会永久丢掉组成员（数据丢失）。
+                pruneModelGroups()
                 _snackbarMessage.value = MessageMark.WARN + "已删除模型: ${model.displayName}"
             } catch (e: Exception) {
                 _snackbarMessage.value = "删除失败: ${e.message}"
             }
+        }
+    }
+
+    /**
+     * ★ v3.18.50 新增：按「当前数据库里仍然存在的模型」剪枝所有模型组。
+     *
+     * 剪枝口径（重要）：
+     *   · 只认 routeKey 是否还在 models 表里 —— 模型行都没了才算失效；
+     *   · 已禁用（is_enabled=0）或服务商停用（providers.is_enabled=0）的模型仍算存在，
+     *     保留在组内，用户重新启用后组即可恢复可用，不做破坏性删除；
+     *   · 组被剪到 0 成员时，组本身保留（由 UI 标红提示 + /v1/models 标 available=false），
+     *     绝不静默删组。
+     *
+     * 仅在「模型行真删除」相关路径调用（删除单个模型 / 删除服务商连带删模型），
+     * 不在同步、预设重建等会批量重建模型的路径调用，避免误剪。
+     */
+    private suspend fun pruneModelGroups() {
+        runCatching {
+            val existingKeys = database.aiModelDao().getAllModelsOnce()
+                .map { it.routeKey }
+                .toSet()
+            com.qtwl.gateway.data.model.ModelGroupStore.pruneToValidKeys(existingKeys)
+        }.onFailure {
+            // 剪枝失败不能影响主流程（删模型本身已成功）
+            android.util.Log.w("GatewayViewModel", "pruneModelGroups failed: ${it.message}")
         }
     }
 

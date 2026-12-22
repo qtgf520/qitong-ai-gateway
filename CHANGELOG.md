@@ -3,7 +3,69 @@
 > 签名证书：qitong.jks (别名: qitong)
 > 最后更新：2026-12-22
 ---
-## 🔄 v3.18.48（正式发布）
+## 🔄 v3.18.50（正式发布）
+> 主题：**模型组改为可展开列表（编辑/删除）+ 测速引擎按线上标准重做 + 组路由三处缺陷修复**
+### 🗂 一、模型组 UI 重构：平铺 Chip → 可展开列表行
+**用户原话**：「那个多选建组 我觉得不够好，为啥呢，没有编辑 没有单独删除 能不能做成列表那种 点击展开 有哪些模型，然后 后面有删除和编辑按钮」
+**旧版问题**：`FilterChip` 平铺，只显示组名，看不到组里有哪些模型；点 Chip 直接删除**无二次确认**；没有编辑入口，改成员只能删组重建。
+**新形态**（新增 `ModelGroupRow` 组件）：每个组一行，左侧状态点（灰=已禁用 / 绿=有可用成员 / 红=全部失效），中间组名 + `N 个模型 · M 个已失效` 副标题，右侧常驻 **编辑** 与 **删除** 按钮，最右侧展开箭头。点击行任意位置展开，逐条列出组内模型及其**实时测速状态**（在线/离线/待测 + TTFT 延迟），模型已被删除的成员标注「模型已删除」。
+**编辑态**：复用建组对话框，标题变「编辑模型组」，组名输入框锁定不可改（`readOnly`），理由写在 `supportingText`——改名会让已接入的客户端配置失效，要换名请删除重建。成员可增可减，每行右侧「✕」就地移除。
+**删除**：新增二次确认对话框，明确列出四条后果（含 N 个模型 / 只删组名不动模型 / 调用该组将返回 404 / 不可撤销），确认按钮用 Error 色。
+### ⚡ 二、测速引擎按线上大模型测速标准重做
+**用户原话**：「希望那个测速 你看看 线上 如何模型测速的 目前 我感觉 目前的测速 有点太垃圾了」
+**旧实现四个硬伤**：①每个模型只打**一次**请求，单次噪声直接进排行榜 → 排名乱跳；②冷启动（TCP/TLS 握手 + 上游加载模型）算进 TTFT → 系统性高估延迟；③token 数靠字符数瞎估 → TPS 不准；④没有稳定性维度，平均 300ms 但偶尔 3s 的模型被误判为优秀。
+**新实现**：
+- **warmup 预热轮**：先发一次极短请求丢弃，把冷启动开销排除在采样之外；
+- **多轮采样 + P50 中位数**：默认 3 轮，TTFT 取中位数（分布长尾重，均值会被单次异常拉爆）；
+- **真实 token**：读上游 `usage.completion_tokens`，读不到才本地估算，并标记来源 `usage`/`estimate`；
+- **TPS 加权正确**：用「总 token / 总 decode 秒」而不是「各轮 TPS 求平均」（各轮 token 数不同，算术平均会让短轮权重过高）；
+- **抖动 jitter**：TTFT 多轮极差，单独记录并作为评分惩罚项；
+- **综合评分 score**：`ttft + (1000/tps*1000)*0.008 + jitter*0.5`，排行榜统一按它排序（例：ttft=300/tps=50 → 460；ttft=800/tps=80 → 900）。
+**健壮性增强**（自动降级，避免整轮必挂）：
+- 部分 OpenAI 兼容上游（one-api/new-api 老版、自建代理）不认 `stream_options`，收到即 400。现用 warmup 兼作能力探测，失败后自动去掉该字段重试并全局降级，不再让整个模型测不出分。
+- warmup 的 `max_tokens` 从 1 提到 8：`max_tokens=1` 时很多模型只吐特殊/空 token，会被误判为「不支持 stream_options」。
+- 修复 Android `org.json` 的 `optString(name, null)` 陷阱：`JSONObject.NULL.toString()=="null"`，`content` 为 JSON null 时会返回 4 字符字符串 `"null"`，污染内容并虚增 token。改用 `isNull()` 先判定。
+- 修复流式 token 虚高：原实现逐包 `estimateTokens` 再累加，而该函数内部 `coerceAtLeast(1)`，短 delta 包会被抬到 ≥1 token，包多则虚高数倍。改为先拼完整文本、最后统一估算一次。
+### 🔗 三、组路由链路核查与三处缺陷修复
+**核查结论（四条链路原本就通）**：`/v1/models` 暴露组（`owned_by="group"`）✅、`resolve()` 按「精确路由键 > alias > 组名 > 裸 modelId」解析 ✅、`chatAttempts()` 命中组名时**范围锁死组内不外溢** ✅、调用处正确传入 `requestedName` ✅。
+**修复的缺陷**：
+1. **组内成员全部失效时组会静默消失**：原 `if (visible <= 0) continue` 让组从 `/v1/models` 凭空消失，用户以为组丢了、排查时连组名都找不到。现改为**始终暴露**，新增 `available` / `available_count` 结构化字段，`display_name` 追加「（无可用成员）」，`member_count` 保留原语义（含失效）以兼容旧客户端。
+2. **`pruneToValidKeys` 是死代码**（全项目 0 处调用）：组数据会永久脏化，残留幽灵成员。现接入「删除模型」与「删除服务商连带删模型」两条**真删除**路径。
+3. **剪枝口径陷阱**：不能拿「已启用模型表」剪枝——用户临时禁用模型或停用服务商就会**永久丢失组成员**（不可逆数据丢失）。改为按**全量模型表**（`getAllModelsOnce`）剪枝，只认模型行是否还在；剪到 0 成员的组保留不删，由 UI 标红与 `available=false` 提示。
+### 🧹 四、排行榜双写竞态修复
+**问题**：`PipelineSpeedRunner.publishRanking`（引擎 IO 协程）与 `GatewayViewModel.publishRankingOrder`（ViewModel 协程）两处都写 `GatewayScheduler.pipelineSortedModelKeys`，谁后写谁生效，表现为「排名偶尔跳回旧顺序」。
+**修法**：新增顶层 `@Synchronized publishRankingToScheduler()` 作为**全项目唯一排序 + 写入点**，统一桶排序（成功→新增→失败→其它；桶内按 `score` 升序，无效退 `latencyMs`，再退 `Double.MAX_VALUE`），两个调用方全部改为委托。
+### ✅ 验证结果
+| 项 | 结果 |
+|---|---|
+| `:app:compileFormalDebugKotlin` | **BUILD SUCCESSFUL / EXIT=0**（零 error，零 warning） |
+| 版本号 | 正式 `com.qtwl.gateway` vC=239 / 3.18.50；测试 `com.qtwl.gateway.cs` vC=239 / **3.18.50-1** |
+---
+## 🔄 v3.18.49（正式发布）
+> 主题：**修两处 UI 遮挡：关于页底部按钮被胶囊挡住 + 服务商对话框内容滚动**
+
+### 🎛 一、关于页代理设置按钮被底部胶囊遮挡
+**根因**：`DataManagementScreen.kt` 内嵌 `AboutScreen`，两者各自创建 `Scaffold`，内层 Scaffold 吃掉了外层预留的 `padding(bottom=96.dp)`，内容滚到底时代理按钮、开关正好压在悬浮玻璃胶囊底下。
+
+**修法**：`AboutScreen` 的滚动 Column 补上 `padding(bottom = 96.dp)`，与外层 `DataManagementScreen`、其他二级页面（`InstancesScreen` / `StatsScreen` / `LocalModelScreen` / `SettingsScreen`）保持一致。
+
+### 📜 二、添加/编辑服务商对话框内容过长、确认按钮被顶没
+**现象**：对话框字段含名称、类型、URL、端口、路径、API Key、自定义 ID、system 角色开关共 8 项，小屏（如 vivo V2171A）上 Confirm/Cancel 被推出可视区。
+
+**修法**：`AddProviderDialog` 与 `EditProviderDialog` 的正文 Column 统一加 `modifier = Modifier.verticalScroll(rememberScrollState())`，内容可上下滑动，按钮始终可达。
+
+### ✅ 验证结果
+| 项 | 结果 |
+|---|---|
+| `:app:compileFormalDebugKotlin` | **BUILD SUCCESSFUL / EXIT=0**（仅 warning） |
+| `:app:assembleFormalRelease` + `:app:assembleCsRelease` | **BUILD SUCCESSFUL in 2m 30s / EXIT=0** |
+| APK 条目数 | 501（formal 50214007 B / cs 50214015 B） |
+| 关键文件 | `AndroidManifest.xml` + `resources.arsc` = 2 |
+| 签名 | `apksigner verify` 正式版与测试版均通过；证书 SHA-256 `c3f6f55c01b0b84141ffd454b87bc5e3211aa945db3a58cf016d62bcb976e43f` |
+| 版本号 | 正式 `com.qtwl.gateway` vC=238 / 3.18.49；测试 `com.qtwl.gateway.cs` vC=238 / **3.18.49-1** |
+| 落盘 | `/sdcard/Download/QiTongGateway/QiTongGateway-v3.18.49.apk` + `-cs.apk` |
+
+---
 > 主题：**10 条清单集中修复：网页管理爆闪终极方案 + 多 key 并发组网 + 模型组路由**
 
 ### 🎯 一、网页管理爆闪（第 4 代方案 / 结构性根治）

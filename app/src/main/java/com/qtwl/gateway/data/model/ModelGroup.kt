@@ -128,7 +128,19 @@ object ModelGroupStore {
         replaceAll(all().filterNot { it.name.equals(name.trim(), ignoreCase = true) })
     }
 
-    /** 模型被删除/禁用后，组成员需要跟着收缩，保持组数据不脏 */
+    /**
+     * 模型被**真正删除**后，把组成员里指向已不存在模型的 routeKey 剪掉，保持组数据不脏。
+     *
+     * ★ v3.18.50：本方法此前是全项目 0 调用的死代码，现由
+     *   `GatewayViewModel.pruneModelGroups()` 在「删除模型 / 删除服务商连带删模型」后调用。
+     *
+     * 传入的 [validKeys] 必须是**全量模型表**的 routeKey 集合（`getAllModelsOnce`），
+     * 不能用「已启用模型表」：用户临时禁用一个模型或停用一个服务商，并不代表要把它
+     * 从组里永久剔除，用启用表剪枝会造成不可逆的数据丢失。
+     *
+     * 剪到 0 成员的组**保留不删** —— 由 UI 标红、/v1/models 标 `available=false` 提示，
+     * 用户补一个成员即可恢复，避免「组凭空消失」的困惑。
+     */
     fun pruneToValidKeys(validKeys: Set<String>) {
         val list = all()
         if (list.isEmpty()) return
