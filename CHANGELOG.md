@@ -1,7 +1,82 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-12-22
+> 最后更新：2026-12-23
+---
+## 🔥 v3.18.51（正式发布）
+> 主题：**测速全失败根因修复（代理绕过）+ 测速错误可读化与自动诊断 + 模型组多选编辑/启用开关/组内测速**
+
+### 🩺 一、测速全盘失败的根因：测速器绕过了代理配置
+**用户原话**：「测速 为啥全提示 错误 失败 修」
+
+**根因（架构性缺陷，不是参数问题）**：`ModelSpeedTester` 原先通过 `defaultClient()` **自建了一个裸 OkHttpClient**——
+
+```kotlin
+OkHttpClient.Builder()
+    .connectTimeout(15, SECONDS).readTimeout(30, SECONDS)
+    .followRedirects(true).retryOnConnectionFailure(false)
+    .build()
+```
+
+这个客户端**完全绕过**了 APP 在 `UpstreamClient.createClient()` 里配置的 `java.net.Proxy(HTTP, InetSocketAddress(host, port))` 与 `Socks5SocketFactory`。
+
+后果链条：用户在「代理设置」里配了代理 → 网关转发上游一切正常 → **但测速器走的是直连** → 需要代理才能访问的上游（OpenAI / Claude / 各类海外中转）在直连下必然超时 → 排行榜**满屏「错误/失败」**。
+
+也就是说：**网关明明是通的，测速却在报错**，用户自然会怀疑「测速坏了」。
+
+**修法**：测速器不再自建客户端，改为运行时取
+`UpstreamClient.getClientForModel(useProxy)` —— 与真实转发**同一条网络路径**。模型侧 `AiModel.useProxy`（`@ColumnInfo("use_proxy")`，默认 true）作为开关，逐一透传到三个调用点：引擎批量测速、`GatewayViewModel.testModelSpeed`（单模型测速）、`precheckForcedPoolModels`（强制池预热探测）。**测速能通 = 转发能通**，两边口径彻底对齐。
+
+### ⏱ 二、修掉「无限读」把测速挂死的反向坑
+转发用的客户端是 `readTimeout(0)` + `callTimeout(0)`（无限，为了支持长流式对话）。测速若原样复用它，遇到「上游接了连接却一个字节都不吐」的情况会**永久阻塞**——协程的 `withTimeoutOrNull` 中断不了 OkHttp 的阻塞 `execute()`，线程就此泄漏，用户看到的是**一直转圈**（比「失败」体验更差）。
+
+现通过 `newBuilder()` 派生**子客户端**，只覆盖超时参数（不新建连接池，代理与 TLS 配置原样继承）：
+- `connectTimeout` 15s / `readTimeout` 30s / `callTimeout` 40s
+- `callTimeout > readTimeout`，否则会把正常的慢流式请求提前砍掉
+- 三项均低于总预算一半，保证单请求失败后还有余量做降级重试
+
+总预算 `DEFAULT_TIMEOUT_MS` 由 45s → **90s**（warmup + 3 轮采样，慢模型 45s 容易撞线被误判超时失败）。
+
+### 🧠 三、测速失败原因可读化 + 界面自动诊断
+**旧体验**：测速失败只显示「测速失败」四个字，用户无法判断是网络、代理、Base URL 还是 Key 的问题。
+
+**新实现**（三件套）：
+1. `extractErrorDetail(raw)` —— 从上游错误体依次尝试 `{error:{message}}` → `{message}` → 原文截前 100 字，把 `HTTP 404 · model not found` 这类真实原因抽出来；
+2. `describeException(e)` —— 网络异常翻译成人话：`SocketTimeoutException→连接超时`、`UnknownHostException→域名解析失败（检查 Base URL）`、`SSLException→TLS 握手失败（证书/代理）`、`ConnectException→连接被拒绝（端口/代理未启动）`；
+3. `singleRound(..., onFail)` 失败回调 —— 把原因一路带回 `measure()` 写入 `SpeedMetrics.errorMessage`，排行榜每行**直接展示真实原因**（最多 2 行）。
+
+**界面自动诊断卡片**：全部模型失败时，在红点下方按失败原因归类给出**可操作处置建议**——超时 → 查「走代理」开关与代理端口白名单；域名解析 → 核对 Base URL 是否含 /v1；TLS → 代理中间人证书问题；连接被拒绝 → 代理未启动/端口错/防火墙；HTTP 401/403 → Key 无效或无权限；HTTP 404 → modelId 与 chatPath 路径错（多为 /v1 重复或缺失）；HTTP 429 → 限流或余额不足。排障思路直接内置进界面，不用再去猜。
+
+### 🔀 四、突破「代理改写 Content-Type」造成的假失败
+旧判定 `val isSSE = "text/event-stream" in ct` 只信响应头。但代理/中转经常把 Content-Type 改写成 `text/plain` 或干脆不返回 → 流式响应被当成非流式解析 → `choices[0].message` 不存在 → 判「无 content」→ **整轮失败（假失败）**。
+
+新增 `peekLooksLikeSSE(source)`：用 `source.request(512)` 预读 + `source.buffer.clone()` **只窥探不消费**，判断前 512 字节是否出现行首 `data:`（SSE 的唯一硬特征）。最终判定 `"text/event-stream" in ct || peekLooksLikeSSE(peekSource)`，比单看 Content-Type 可靠得多。
+
+### 🗂 五、模型组：多选批量添加 / 单个删除 / 启用开关 / 组内测速
+**用户原话**：「点击编辑 还可以 多选啊 添加 或删掉单个模型 你看看有的就不用加了 没有的加一下」
+
+**发现真缺陷**：编辑对话框里只列「已选成员」，旁边写着「请在下方列表勾选」——但对话框是**模态**的，下面那份模型列表被它挡住了，**根本点不到**。等于「只能删、不能加」，改成员只能删组重建。
+
+**修复**：对话框内自带**全量模型勾选清单**
+- 勾上即入组、取消即出组（**单删就是这个动作**）
+- 支持**多选批量添加**，已选成员自动排到最前
+- 顶部搜索框（别名 / 模型名 / 模型ID / 路由键都能搜）
+- 「全选」只对**当前搜索结果**生效，不会误伤被筛掉的模型；「清空」一键清空
+- 模型名 + 副标题（有别名时显示真实 modelId），勾选的加粗
+
+**同时补齐三处缺失能力**（数据模型早就有 `enabled` 字段，但**一直没有 UI 入口**）：
+1. **启用/禁用开关**（Switch）—— 此前想停用某个组只能删掉，删掉后客户端配置就 404。现在可随时停用并保留配置。
+2. **⚡ 测这一组** —— 只测该组成员，不惊动全站几百个模型，测完即可判断「这个组现在能不能用」。
+3. **🧹 清失效(N)** —— 模型被真删后残留的孤儿 routeKey 一键清除，不再让「5 个模型 · 2 个已失效」一直挂着。
+
+### ✅ 验证结果
+| 项 | 结果 |
+|---|---|
+| `compileFormalDebugKotlin` | BUILD SUCCESSFUL（零 error） |
+| `clean + assembleFormalRelease + assembleCsRelease` | BUILD SUCCESSFUL |
+| 双轨签名（apksigner 34.0.0） | 正式版 / 测试版均 verified |
+| 版本号 | 正式 vC=240 / 3.18.51，测试 vC=240 / 3.18.51-1 |
+
 ---
 ## 🔄 v3.18.50（正式发布）
 > 主题：**模型组改为可展开列表（编辑/删除）+ 测速引擎按线上标准重做 + 组路由三处缺陷修复**

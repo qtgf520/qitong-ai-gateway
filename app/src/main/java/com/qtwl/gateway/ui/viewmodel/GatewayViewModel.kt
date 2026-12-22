@@ -3279,9 +3279,17 @@ fun getDisplayModelName(model: AiModel): String {
                         _snackbarMessage.value = MessageMark.FAIL + "${model.displayName}: 未找到关联服务商"
                         return@withContext
                     }
-                    val metrics = speedTester.measure(model.modelId, provider.resolvedBaseUrl, provider.apiKey, provider.chatPath)
+                    val metrics = speedTester.measure(
+                        modelId = model.modelId,
+                        baseUrl = provider.resolvedBaseUrl,
+                        apiKey = provider.apiKey,
+                        chatPath = provider.chatPath,
+                        // ★ v3.18.51：与网关转发一致的代理策略
+                        useProxy = model.useProxy,
+                    )
                     val result = if (metrics.ttftMs < 0) {
-                        MessageMark.FAIL + "${model.displayName}: 测速失败"
+                        // ★ 带上真实失败原因，别再只说「测速失败」
+                        MessageMark.FAIL + "${model.displayName}: " + metrics.errorMessage.ifBlank { "测速失败" }
                     } else {
                         " ${model.displayName}: TTFT=${metrics.ttftMs}ms  TPS=${"%.1f".format(metrics.tps)}  总=${metrics.totalMs}ms  tokens=${metrics.tokenCount}"
                     }
@@ -3614,7 +3622,9 @@ fun clearChatError() {
                             modelId = model.modelId,
                             baseUrl = provider.resolvedBaseUrl,
                             apiKey = provider.apiKey.orEmpty(),
-                            chatPath = provider.chatPath
+                            chatPath = provider.chatPath,
+                            // ★ v3.18.51：预热探测也要走模型自己的代理策略
+                            useProxy = model.useProxy,
                         )
                     }
                 } catch (_: Exception) {}

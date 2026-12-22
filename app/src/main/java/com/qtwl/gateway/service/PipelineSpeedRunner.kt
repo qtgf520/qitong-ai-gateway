@@ -207,6 +207,9 @@ object PipelineSpeedRunner {
                                     baseUrl = resolvedUrl,
                                     apiKey = provider.apiKey,
                                     chatPath = provider.chatPath,
+                                    // ★ v3.18.51：必须传模型自己的代理策略，
+                                    //   否则需要代理才能访问的上游测速全超时（满屏失败）
+                                    useProxy = model.useProxy,
                                 )
                                 ttft = metrics.ttftMs
                                 latency = metrics.totalMs

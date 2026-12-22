@@ -40,7 +40,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.ui.draw.scale
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.BarChart
@@ -720,10 +722,65 @@ Text(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = indicatorText,
-                        style = MaterialTheme.typography.labelSmall,
+style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,
                         color = indicatorColor
                     )
+                }
+                // ★ v3.18.51：全盘失败时给可操作的诊断，而不是让用户干瞪眼
+                //   用户原话：「测速 为啥全提示 错误 失败 修」——
+                //   以前只显示一个大红点，用户不知道是网络、代理还是 Base URL 的问题。
+                //   这里按失败原因归类并给出对应处置建议，等于把排障思路内置进界面。
+                if (allFailed || (pStatus.isNotEmpty() && !pRunning && !hasReadyModel)) {
+                    val reasons = doneItems.mapNotNull { it.errorMessage.takeIf { m -> m.isNotBlank() } }
+                    val hint = when {
+                        reasons.isEmpty() -> "点「启动」重新测速，若仍全失败请检查服务商 Base URL 与 API Key"
+                        reasons.any { "超时" in it } ->
+                            "多为网络不通：检查该模型的「走代理」开关，或代理端口/IP 白名单"
+                        reasons.any { "域名解析" in it } ->
+                            "Base URL 域名写错或 DNS 被拦：核对服务商地址是否含 /v1"
+                        reasons.any { "TLS" in it || "证书" in it } ->
+                            "证书校验失败：代理做了中间人，或域名与证书不匹配"
+                        reasons.any { "连接被拒绝" in it } ->
+                            "端口不通：代理未启动 / 端口填错 / 防火墙拦截"
+                        reasons.any { "HTTP 401" in it || "HTTP 403" in it } ->
+                            "鉴权失败：API Key 无效或无该模型权限"
+                        reasons.any { "HTTP 404" in it } ->
+                            "模型或路径不存在：核对 modelId 与 chatPath（多数是 /v1 重复或缺失）"
+                        reasons.any { "HTTP 429" in it } ->
+                            "被限流/余额不足：换 Key 或稍后重试"
+                        else -> "全部失败，展开上方任一条查看具体原因"
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = Error.copy(alpha = 0.08f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Text(
+                                localizedText("🧠 自动诊断", "🧠 Auto diagnosis"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Error
+                            )
+                            Text(
+                                localizeRuntimeText(hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            // 原因去重后精简展示（最多 3 类，避免刷屏）
+                            reasons.distinct().take(3).forEach { r ->
+                                Text(
+                                    "· $r",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Error.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // ★★ 首页显示当前AI助手切换的模型 ★★
@@ -957,11 +1014,20 @@ Text(
                                             Spacer(modifier = Modifier.weight(1f))
                                             Icon(imageVector = AppIcons.get("check_circle"), contentDescription = null, tint = Online, modifier = Modifier.size(14.dp))
                                         } else if (isError) {
+                                            // ★ v3.18.51：优先展示结构化 errorMessage
+                                            //   用户反馈「测速为啥全提示错误失败」—— 光看到「失败」
+                                            //   两个字根本没法排查。这里把真实原因亮出来：
+                                            //   HTTP 404 · model not found / 连接超时 /
+                                            //   域名解析失败 / TLS 握手失败 / 连接被拒绝…
                                             Text(
-                                                localizeRuntimeText(PipelineStatusMark.strip(item.status)),
+                                                localizeRuntimeText(
+                                                    item.errorMessage.ifBlank {
+                                                        PipelineStatusMark.strip(item.status)
+                                                    }
+                                                ),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Error,
-                                                maxLines = 1,
+                                                maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f)
                                             )
@@ -2184,6 +2250,8 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
     var editingGroupName by remember { mutableStateOf("") }
     var pendingDeleteGroup by remember { mutableStateOf<com.qtwl.gateway.data.model.ModelGroup?>(null) }
     var groupNameInput by remember { mutableStateOf("") }
+    // ★ v3.18.51：编辑对话框内的模型搜索词（成员/候选多时快速定位）
+    var groupDialogQuery by remember { mutableStateOf("") }
     // 已存在的组（用于顶部快捷管理）
     var groupsVersion by remember { mutableStateOf(0) }
     val groups = remember(groupsVersion) { com.qtwl.gateway.data.model.ModelGroupStore.all() }
@@ -2314,7 +2382,7 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                 ) {
                     if (!selectMode) {
                         OutlinedButton(
-                            onClick = { selectMode = true; selectedKeys.clear() },
+                            onClick = { selectMode = true; selectedKeys.clear(); groupDialogQuery = "" },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(localizedText("＋ 多选建组", "+ New group"))
@@ -2372,11 +2440,76 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                                     // 预填组名 + 预勾选成员，进入编辑态
                                     editingGroupName = g.name
                                     groupNameInput = g.name
+                                    groupDialogQuery = ""
                                     selectedKeys.clear()
                                     g.routeKeys.forEach { selectedKeys[it] = true }
                                     showGroupDialog = true
                                 },
                                 onDelete = { pendingDeleteGroup = g },
+                                // ★ v3.18.51：启用/禁用（数据模型早就有 enabled 字段，
+                                //   但一直没有入口 —— 用户想「先停用某个组」只能删掉，
+                                //   删掉后客户端配置就 404。这里补上开关。）
+                                onToggleEnabled = {
+                                    com.qtwl.gateway.data.model.ModelGroupStore.upsert(
+                                        g.copy(enabled = !g.enabled)
+                                    )
+                                    groupsVersion++
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        localizeRuntimeText(
+                                            if (g.enabled) "已停用模型组 ${g.name}" else "已启用模型组 ${g.name}"
+                                        ),
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).apply {
+                                        setGravity(
+                                            android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+                                            0, 400
+                                        )
+                                    }.show()
+                                },
+                                // 组内成员一键测速：只测这一组，不动全站
+                                onTestGroup = {
+                                    val keys = g.routeKeys.toSet()
+                                    val targets = models.filter { it.routeKey in keys }
+                                    if (targets.isEmpty()) {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            localizeRuntimeText("组内没有可用模型"),
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        targets.forEach { viewModel.testModelSpeed(it) }
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            localizeRuntimeText("已开始测速 ${targets.size} 个模型"),
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                // 清理失效成员：模型真被删了，routeKey 已经指向不存在的对象
+                                onCleanInvalid = {
+                                    val byKey = models.associateBy { it.routeKey }
+                                    val valid = g.routeKeys.filter { byKey[it] != null }
+                                    if (valid.size == g.routeKeys.size) {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            localizeRuntimeText("没有失效成员"),
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        com.qtwl.gateway.data.model.ModelGroupStore.upsert(
+                                            g.copy(routeKeys = valid)
+                                        )
+                                        groupsVersion++
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            localizeRuntimeText(
+                                                "已清理 ${g.routeKeys.size - valid.size} 个失效成员"
+                                            ),
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
                             )
                         }
                     }
@@ -2709,59 +2842,132 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    // 组内成员：可就地移除
+                    // ── v3.18.51：成员选择器（全量模型 + 复选框）──────────────
+                    //   用户原话：「点击编辑 还可以 多选啊 添加 或删掉单个模型」
+                    //
+                    //   旧实现的硬伤：对话框里只列「已选成员」，旁边写着「请在下方列表勾选」，
+                    //   但对话框是模态的，下面那份模型列表被挡住了 —— 根本点不到。
+                    //   等于「只能删不能加」，改成员只能删组重来。
+                    //
+                    //   新做法：对话框内自带全量模型清单，勾选即入组、取消即出组，
+                    //   配搜索框 + 全选/清空，几十个模型也能几秒配完。
+                    val dialogQuery = groupDialogQuery.trim()
+                    val dialogModels = if (dialogQuery.isEmpty()) models
+                    else models.filter {
+                        it.displayName.contains(dialogQuery, true) ||
+                            it.modelId.contains(dialogQuery, true) ||
+                            it.customAlias.contains(dialogQuery, true) ||
+                            it.routeKey.contains(dialogQuery, true)
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            localizedText("组内模型（${memberModels.size}）", "Members (${memberModels.size})"),
+                            localizedText(
+                                "组内模型（${memberModels.size}/${models.size}）",
+                                "Members (${memberModels.size}/${models.size})"
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
-                        if (memberModels.isEmpty()) {
-                            Text(
-                                localizedText("请在下方列表勾选", "Tick models in the list below"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = {
+                                    // 只对「当前搜索结果」生效：全选不会误伤被筛掉的模型
+                                    dialogModels.forEach { selectedKeys[it.routeKey] = true }
+                                },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                    horizontal = 8.dp, vertical = 0.dp
+                                )
+                            ) {
+                                Text(localizedText("全选", "All"), style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = { selectedKeys.clear() },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                    horizontal = 8.dp, vertical = 0.dp
+                                )
+                            ) {
+                                Text(localizedText("清空", "None"), style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
-                    // 成员可滚动的容器（组可能很大，避免对话框撑爆）
+                    OutlinedTextField(
+                        value = groupDialogQuery,
+                        onValueChange = { groupDialogQuery = it },
+                        placeholder = { Text(localizedText("搜索模型（别名 / 模型名 / 服务商）", "Search models")) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (groupDialogQuery.isNotEmpty()) {
+                                IconButton(onClick = { groupDialogQuery = "" }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    // 可勾选模型清单（组可能很大，限高滚动，避免对话框撑爆）
+                    //   · 勾上 = 加入组，取消 = 移出组（单删就是这个动作）
+                    //   · 已选成员排在最前，边勾边看得到自己挑了什么
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 180.dp)
+                            .heightIn(max = 220.dp)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
                     ) {
-                        memberModels.forEach { m ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "· ${m.customAlias.ifBlank { m.displayName }}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { selectedKeys[m.routeKey] = false },
-                                    modifier = Modifier.size(28.dp)
+                        if (dialogModels.isEmpty()) {
+                            Text(
+                                localizedText(
+                                    "没有匹配的模型，请换个关键词",
+                                    "No model matches, try another keyword"
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                        dialogModels
+                            .sortedByDescending { selectedKeys[it.routeKey] == true }
+                            .forEach { m ->
+                                val checked = selectedKeys[m.routeKey] == true
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selectedKeys[m.routeKey] = !checked }
+                                        .padding(vertical = 1.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        Icons.Default.Clear,
-                                        contentDescription = localizedText("移出该组", "Remove from group"),
-                                        tint = Error,
-                                        modifier = Modifier.size(16.dp)
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { selectedKeys[m.routeKey] = it },
+                                        modifier = Modifier.size(30.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            m.customAlias.ifBlank { m.displayName },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (checked) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        // 副标题只在有别名/与显示名不同的时候才显示，省纵向空间
+                                        if (m.customAlias.isNotBlank() && m.displayName != m.customAlias) {
+                                            Text(
+                                                m.modelId,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
                     }
                 }
             },
@@ -2893,6 +3099,9 @@ private fun ModelGroupRow(
     models: List<com.qtwl.gateway.data.model.AiModel>,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onToggleEnabled: () -> Unit = {},
+    onTestGroup: () -> Unit = {},
+    onCleanInvalid: () -> Unit = {},
 ) {
     var expanded by remember { mutableStateOf(false) }
     // 组内成员解析：routeKeys → 实际模型对象（找不到说明模型被删了，标记为「已失效」）
@@ -2958,6 +3167,16 @@ private fun ModelGroupRow(
                         color = if (effectiveCount == 0) Error else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                // ★ v3.18.51：启用开关（数据模型有 enabled 字段，此前没有 UI 入口）
+                //   用 Switch 而不是图标：开关一眼就知道是「通/断」，不需要试。
+                //   放在编辑/删除前面，避免误触删除。
+                Switch(
+                    checked = group.enabled,
+                    onCheckedChange = { onToggleEnabled() },
+                    modifier = Modifier
+                        .scale(0.7f)
+                        .size(36.dp)
+                )
                 // 编辑
                 IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
                     Icon(
@@ -2989,6 +3208,46 @@ private fun ModelGroupRow(
             // ── 展开区：成员列表 ──
             if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                // ★ v3.18.51：组级批量操作
+                //   有了这两个按钮，「组能不能用」就不用挨个去排行榜看了：
+                //   · 测这一组 —— 只测组成员，不惊动全站几百个模型
+                //   · 清失效   —— 模型被删后残留的孤儿 routeKey 一键抹掉，
+                //                 否则「5 个模型 · 2 个已失效」会一直挂着
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 28.dp, end = 8.dp, top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TextButton(
+                        onClick = onTestGroup,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 10.dp, vertical = 0.dp
+                        )
+                    ) {
+                        Text(
+                            localizedText("⚡ 测这一组", "⚡ Test group"),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    if (effectiveCount < group.routeKeys.size) {
+                        TextButton(
+                            onClick = onCleanInvalid,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                horizontal = 10.dp, vertical = 0.dp
+                            )
+                        ) {
+                            Text(
+                                localizedText(
+                                    "🧹 清失效(${group.routeKeys.size - effectiveCount})",
+                                    "🧹 Clean (${group.routeKeys.size - effectiveCount})"
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Error
+                            )
+                        }
+                    }
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
