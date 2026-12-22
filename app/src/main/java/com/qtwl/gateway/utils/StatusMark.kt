@@ -17,9 +17,18 @@ object PipelineStatusMark {
 
     /** 测速成功 */
     const val OK = "[OK]"
-
     /** 测速失败 */
     const val FAIL = "[FAIL]"
+
+    /**
+     * 新增未测（v3.18.48）
+     *
+     * 用户明确要求：模型只要添加了就立刻出现在首页排行，默认直接算「在线」，
+     * 只有真正跑过测速才改成实测状态。所以它不是 WAIT（等待中/灰标），
+     * 而是「乐观在线」—— 绿标但标注未测，参与调度且排在实测成功之后。
+     */
+    const val NEW = "[NEW]"
+
 
     /** 等待测速 */
     const val WAIT = "[WAIT]"
@@ -35,17 +44,48 @@ object PipelineStatusMark {
     fun isFail(status: String): Boolean = status.startsWith(FAIL)
 
     fun isWait(status: String): Boolean = status.startsWith(WAIT)
-
     fun isTesting(status: String): Boolean = status.startsWith(TEST)
+
+    /** 新增未测（乐观在线） */
+    fun isNew(status: String): Boolean = status.startsWith(NEW)
+
+    /** 是否可参与调度：实测成功 + 新增未测（用户要求新增模型默认在线） */
+    fun isUsable(status: String): Boolean = isOk(status) || isNew(status)
+
 
     /** 剥离标记，返回可展示的纯文本 */
     fun strip(status: String): String = when {
         status.startsWith(OK) -> status.removePrefix(OK).trim()
+        status.startsWith(NEW) -> status.removePrefix(NEW).trim()
         status.startsWith(FAIL) -> status.removePrefix(FAIL).trim()
         status.startsWith(WAIT) -> status.removePrefix(WAIT).trim()
         status.startsWith(TEST) -> status.removePrefix(TEST).trim()
         else -> status
     }
+
+    /**
+     * 排行榜统一分桶（v3.18.48 新增）
+     *
+     * 背景：以前两处排序各写各的——
+     *   · UI 用 `compareBy { !isDone }`（只看是否测过）
+     *   · 引擎用 `sortedBy { latencyMs }`（只看延迟）
+     * 而「未测速」项的 latencyMs 默认是 0，于是引擎排序会把**没测过的模型排到第 1 名**，
+     * 直接写进 GatewayScheduler.pipelineSortedModelKeys 拿去调度 —— 一调就失败。
+     * 这就是「排行榜有问题」的真因。
+     *
+     * 现在统一为三桶：0=测速成功 → 1=测速失败 → 2=未测/待测。
+     * 同桶内再按 latencyMs 升序（未测桶 latencyMs 全是 0，顺序由插入顺序决定，稳定）。
+     */
+    fun rankBucket(status: String): Int = when {
+        isOk(status) -> 0
+        isNew(status) -> 1
+        isFail(status) -> 2
+        else -> 3
+    }
+
+    /** 排行榜比较器（全项目唯一口径，禁止各处再自己写） */
+    fun rankComparator(): Comparator<Pair<String, Long>> =
+        compareBy<Pair<String, Long>> { rankBucket(it.first) }.thenBy { it.second }
 }
 
 /**

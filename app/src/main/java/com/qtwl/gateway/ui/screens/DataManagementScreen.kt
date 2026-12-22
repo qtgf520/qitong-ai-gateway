@@ -1735,10 +1735,7 @@ fun AboutScreen(viewModel: GatewayViewModel = viewModel(factory = GatewayViewMod
     val proxyEnabled by viewModel.proxyEnabled.collectAsState(initial = false)
     val proxyProfiles by viewModel.proxyProfiles.collectAsState()
     val activeProxyId by viewModel.activeProxyId.collectAsState()
-    var clickCount by remember { mutableIntStateOf(0) }
-    var lastClickTime by remember { mutableLongStateOf(0L) }
-
-    // 动态获取版本号
+// 动态获取版本号
     val appVersion = remember {
         try {
             context.packageManager.getPackageInfo(context.packageName, 0).let { "${it.versionName}" }
@@ -1922,17 +1919,20 @@ fun AboutScreen(viewModel: GatewayViewModel = viewModel(factory = GatewayViewMod
             }
 
             Spacer(modifier = Modifier.height(16.dp))
-            // 隐藏的秘密通道 — 连点3次打开代理管理
-            Surface(modifier = Modifier.fillMaxWidth().height(40.dp), color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f), shape = MaterialTheme.shapes.small,
-                onClick = {
-                    val now = System.currentTimeMillis()
-                    if (now - lastClickTime <= 3000) { clickCount++; if (clickCount >= 3) { viewModel.showProxyConfig(); clickCount = 0 } }
-                    else { clickCount = 1 }
-                    lastClickTime = now
-                }) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("🔌", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
-                }
+            // ═══════════════════════════════════════════════════════════════
+            // 代理管理入口（v3.18.48：从「连点3次的隐藏🔌」改成显式按钮）
+            //
+            // 旧实现是一个 40dp 高、内容只有一个 🔌 的半透明 Surface，必须 3 秒内连点 3 次
+            // 才会打开代理管理。用户原文：「关于里的代理，貌似被和谐了吗？」
+            // —— 功能没删，只是入口隐蔽到没人找得到。现在直接给一个清楚的按钮。
+            // ═══════════════════════════════════════════════════════════════
+            OutlinedButton(
+                onClick = { viewModel.showProxyConfig() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Settings, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text(localizedText("代理设置", "Proxy settings"))
             }
 
             // 代理管理弹窗

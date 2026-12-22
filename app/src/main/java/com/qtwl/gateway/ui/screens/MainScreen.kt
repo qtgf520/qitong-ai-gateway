@@ -471,6 +471,8 @@ fun HomeScreen(viewModel: GatewayViewModel) {
         val pRunning by pipelineRunning.collectAsState()
         val pProgress by pipelineProgress.collectAsState()
         val pCountdown by pipelineCountdown.collectAsState()
+        val pRoundDone by com.qtwl.gateway.ui.viewmodel.pipelineRoundDone.collectAsState()
+        val pRoundTotal by com.qtwl.gateway.ui.viewmodel.pipelineRoundTotal.collectAsState()
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
@@ -555,6 +557,28 @@ Text(
                             else viewModel.startPipelineTest()
                         },
                         filled = !pRunning
+                    )
+                }
+
+                // ★★ v3.18.48：本轮进度 + 倒计时（把「引擎在跑」和「正在测某个」区分开）★★
+                if (pRunning) {
+                    val roundText = if (pRoundTotal > 0)
+                        " ${pRoundDone}/${pRoundTotal}"
+                    else ""
+                    Text(
+                        text = if (pCountdown > 0)
+                            "⏳ ${localizedText("本轮完成，等待下一轮", "Round done, waiting")}$roundText · " +
+                                "%02d:%02d".format(pCountdown / 60, pCountdown % 60)
+                        else
+                            "🔄 ${localizedText("测速进行中", "Speed testing")}${if (roundText.isBlank()) " ${(pProgress * 100).toInt()}%" else roundText}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    LinearProgressIndicator(
+                        progress = { if (pCountdown > 0) 1f else pProgress },
+                        modifier = Modifier.fillMaxWidth().height(3.dp).padding(top = 2.dp)
                     )
                 }
 
@@ -650,7 +674,7 @@ Text(
                     }
                 }
 
-                // ★★ 测速倒计时显示 ★★
+                // ★★ 测速倒计时显示（仅在跑测阶段之外显示；跑测阶段已在上面统一显示）★★
                 if (pCountdown > 0 && !pRunning) {
                     val mins = pCountdown / 60
                     val secs = pCountdown % 60
@@ -1487,6 +1511,20 @@ fun ProvidersScreen(viewModel: GatewayViewModel) {
     }
 }
 
+/**
+ * 服务商卡片标题（v3.18.48）
+ *
+ * 旧代码写死 `"P${provider.id}·${name}"` —— 用户在「添加/编辑服务商」里填的**自定义ID**
+ * （如 P001、openai-main）根本没被用上，所以用户反馈「服务商自定义 p 什么 的显示不出来/被压缩」。
+ * 现在：优先用自定义ID，回退到数据库ID；统一加 P 前缀，且标题独占一行不再被按钮挤压。
+ */
+private fun providerDisplayTitle(provider: Provider): String {
+    val custom = runCatching { GatewayForegroundService.getProviderCustomId(provider.id) }.getOrDefault("").trim()
+    val raw = custom.ifBlank { provider.id.toString() }
+    val shown = if (raw.startsWith("P", ignoreCase = true)) raw else "P$raw"
+    return "$shown·${localizeGeneratedName(provider.name)}"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ProviderCard(
@@ -1514,18 +1552,19 @@ private fun ProviderCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                // 左侧：名称 + 状态标签，允许标题自动换行
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                // 左侧：标题独占一行（v3.18.48 修「自定义 P 显示被压缩」）
+                // 旧写法把标题和「已启用」标签挤在同一 Row 里，右侧还有 6 个按钮抢宽度，
+                // 小屏上标题只剩百来 dp，「P001·某服务商」直接被压成两行/省略号。
+                // 现在：标题单独一行 maxLines=1 + 省略号，状态标签移到标题右侧之外的第二行。
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "P${provider.id}·${localizeGeneratedName(provider.name)}",
+                        text = providerDisplayTitle(provider),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f, fill = false)
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     Surface(
                         color = if (provider.isEnabled) Online.copy(alpha = 0.15f) else Offline.copy(alpha = 0.15f),
                         shape = MaterialTheme.shapes.small
@@ -1785,12 +1824,19 @@ private fun AddProviderDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 
-                // 自定义ID
+                // 自定义ID（v3.18.48：label 从「自定义ID（pID显示用，留空=用数据库ID）」缩短，
+                // 旧长 label 在窄屏上被 OutlinedTextField 压缩成多行/看不见，用户以为输入框坏了）
                 OutlinedTextField(
                     value = form.customId,
                     onValueChange = { viewModel.updateFormField("customId", it) },
-                    label = { Text(localizedText("自定义ID（pID显示用，留空=用数据库ID）", "Custom ID (pID display, blank=default)")) },
+                    label = { Text(localizedText("自定义ID", "Custom ID")) },
                     placeholder = { Text(localizedText("如: P001", "e.g.: P001")) },
+                    supportingText = {
+                        Text(
+                            localizedText("服务商卡片上显示的编号，留空则用数据库ID", "Shown on the provider card; blank = DB id"),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1991,12 +2037,18 @@ supportingText = {
                     modifier = Modifier.fillMaxWidth()
                 )
                 
-                // 自定义ID
+                // 自定义ID（v3.18.48 同添加对话框：短 label + 辅助说明，避免窄屏被压缩）
                 OutlinedTextField(
                     value = customId,
                     onValueChange = { customId = it },
-                    label = { Text(localizedText("自定义ID（pID显示用，留空=用数据库ID）", "Custom ID (pID display, blank=default)")) },
+                    label = { Text(localizedText("自定义ID", "Custom ID")) },
                     placeholder = { Text(localizedText("如: P001", "e.g.: P001")) },
+                    supportingText = {
+                        Text(
+                            localizedText("服务商卡片上显示的编号，留空则用数据库ID", "Shown on the provider card; blank = DB id"),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -2103,6 +2155,13 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
     var filterToolCall by remember { mutableStateOf(false) }
     var filterVision by remember { mutableStateOf(false) }
     var showManualAddModel by remember { mutableStateOf(false) }
+    // ── v3.18.48 模型组（多选建组）──
+    var selectMode by remember { mutableStateOf(false) }
+    val selectedKeys = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    var showGroupDialog by remember { mutableStateOf(false) }
+    // 已存在的组（用于顶部快捷管理）
+    var groupsVersion by remember { mutableStateOf(0) }
+    val groups = remember(groupsVersion) { com.qtwl.gateway.data.model.ModelGroupStore.all() }
 
     // 搜索 + 标签筛选
     val filteredModels = remember(models, searchQuery, languageTick, filterToolCall, filterVision) {
@@ -2211,6 +2270,83 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                     onClick = { filterVision = !filterVision },
                     label = { Text("👁️ 视觉") }
                 )
+            }
+        }
+        // ══════════════════════════════════════════════════════════════
+        // ★ v3.18.48 模型组工具栏
+        //
+        // 需求：「多选可以，通过比如自定义 ai001，那用他时只跑对应他的模型」
+        // 交互：
+        //   · 点「建组」进入多选模式 → 勾选模型 → 「完成」弹框填组名 → 保存
+        //   · 已存在的组以 Chip 形式列在下面，长按/点击可删除
+        // ══════════════════════════════════════════════════════════════
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!selectMode) {
+                        OutlinedButton(
+                            onClick = { selectMode = true; selectedKeys.clear() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(localizedText("＋ 多选建组", "+ New group"))
+                        }
+                    } else {
+                        Text(
+                            localizedText(
+                                "已选 ${selectedKeys.count { it.value }} 个模型",
+                                "${selectedKeys.count { it.value }} selected"
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { selectMode = false; selectedKeys.clear() }) {
+                            Text(localizedText("取消", "Cancel"))
+                        }
+                        Button(
+                            onClick = { showGroupDialog = true },
+                            enabled = selectedKeys.any { it.value }
+                        ) {
+                            Text(localizedText("完成", "Done"))
+                        }
+                    }
+                }
+                if (groups.isNotEmpty()) {
+                    Text(
+                        localizedText("已有模型组（点击可移除）", "Existing groups (tap to remove)"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+// 避免使用 FlowRow（ExperimentalLayoutApi，不同 compose 版本稳定性不一），
+                    // 直接用 Column + 每行一个 Chip，行为确定、零编译风险。
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        groups.forEach { g ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        if (g.name.isNotBlank()) {
+                                            com.qtwl.gateway.data.model.ModelGroupStore.remove(g.name)
+                                            groupsVersion++
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            "${g.name} (${g.routeKeys.size})" +
+                                                if (g.enabled) "" else localizedText(" · 已禁用", " · off")
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         // 同步结果提示
@@ -2357,7 +2493,15 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
                     )
                 }
                 items(modelList, key = { it.id }) { model ->
-                    ModelCard(model = model, viewModel = viewModel)
+                    ModelCard(
+                        model = model,
+                        viewModel = viewModel,
+                        selectMode = selectMode,
+                        selected = selectedKeys[model.routeKey] == true,
+                        onToggleSelect = { checked ->
+                            selectedKeys[model.routeKey] = checked
+                        }
+                    )
                 }
             }
 
@@ -2459,21 +2603,134 @@ fun ModelsScreen(viewModel: GatewayViewModel) {
             dismissButton = { TextButton(onClick = { showManualAddModel = false }) { Text(localizedText("关闭", "Close")) } }
         )
     }
+    // ══════════════════════════════════════════════════════════════════
+    // ★ v3.18.48 建组对话框
+    //
+    // 校验：
+    //   · 组名不能空、不能与已有组重名（大小写不敏感）
+    //   · 组名不能等于已存在的模型别名 / 路由键 / 裸 modelId，
+    //     否则调用时会与模型撞车（resolve 的优先级虽然保住了组，
+    //     但用户会更困惑「为什么我填 ai001 结果跑了别的模型」）
+    //   · 至少选 1 个模型（按钮已 disabled，这里再兜一层）
+    // ══════════════════════════════════════════════════════════════════
+    if (showGroupDialog) {
+        var groupName by remember { mutableStateOf("") }
+        val takenNames = remember(groupsVersion) {
+            models.flatMap { listOf(it.customAlias.trim(), it.modelId, it.routeKey) }
+                .filter { it.isNotBlank() }.toSet()
+        }
+        val trimmed = groupName.trim()
+        val error = when {
+            trimmed.isEmpty() -> localizedText("请填写组名，例如 ai001", "Enter a group name, e.g. ai001")
+            com.qtwl.gateway.data.model.ModelGroupStore.nameTaken(trimmed) ->
+                localizedText("该组名已被占用", "Name already used by another group")
+            takenNames.contains(trimmed) ->
+                localizedText("该名称与已有模型/别名冲突，请换一个", "Conflicts with an existing model or alias")
+            else -> ""
+        }
+        AlertDialog(
+            onDismissRequest = { showGroupDialog = false },
+            title = { Text(localizedText("新建模型组", "New model group")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = groupName,
+                        onValueChange = { groupName = it },
+                        label = { Text(localizedText("组名（调用时填这个）", "Group name (use as model)")) },
+                        placeholder = { Text("ai001") },
+                        singleLine = true,
+                        isError = error.isNotEmpty() && trimmed.isNotEmpty(),
+                        supportingText = {
+                            Text(
+                                if (error.isNotEmpty()) error
+                                else localizedText(
+                                    "调用时 model=\"${trimmed.ifBlank { "ai001" }}\" 只在该组的 ${selectedKeys.count { it.value }} 个模型里跑",
+                                    "model=\"${trimmed.ifBlank { "ai001" }}\" will only use these ${selectedKeys.count { it.value }} models"
+                                ),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    // 列出已选模型，让用户确认范围
+                    Text(
+                        localizedText("组内模型：", "Members:"),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        models.filter { selectedKeys[it.routeKey] == true }.forEach { m ->
+                            Text(
+                                "· ${m.customAlias.ifBlank { m.displayName }} (${m.routeKey})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val keys = models.filter { selectedKeys[it.routeKey] == true }.map { it.routeKey }
+                        if (trimmed.isNotEmpty() && keys.isNotEmpty() && error.isEmpty()) {
+                            com.qtwl.gateway.data.model.ModelGroupStore.upsert(
+                                com.qtwl.gateway.data.model.ModelGroup(
+                                    name = trimmed,
+                                    routeKeys = keys,
+                                    enabled = true
+                                )
+                            )
+                            groupsVersion++
+                            selectMode = false
+                            selectedKeys.clear()
+                            showGroupDialog = false
+                            android.widget.Toast.makeText(
+                                context,
+                                localizeRuntimeText("已创建模型组 $trimmed"),
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    enabled = error.isEmpty() && selectedKeys.any { it.value }
+                ) {
+                    Text(localizedText("保存", "Save"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGroupDialog = false }) { Text(localizedText("取消", "Cancel")) }
+            }
+        )
+    }
 }
 @Composable
-private fun ModelCard(model: AiModel, viewModel: GatewayViewModel) {
+private fun ModelCard(
+    model: AiModel,
+    viewModel: GatewayViewModel,
+    selectMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: ((Boolean) -> Unit)? = null,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = if (model.isEnabled)
-                MaterialTheme.colorScheme.surface
-            else
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+            containerColor = when {
+                selectMode && selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                model.isEnabled -> MaterialTheme.colorScheme.surface
+                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+            }
         )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             // 第一行：模型名称 + ID
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // ★ v3.18.48：多选模式下的勾选框（建组用）。
+                // 只在 selectMode 出现，平时不占位，不影响原有手感。
+                if (selectMode) {
+                    Checkbox(
+                        checked = selected,
+                        onCheckedChange = { onToggleSelect?.invoke(it) }
+                    )
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(

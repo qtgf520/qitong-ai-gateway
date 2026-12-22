@@ -267,8 +267,28 @@ class GatewayService(private val database: AppDatabase) {
                                 put("model_id", JsonPrimitive(publicId))
                                 put("raw_model_id", JsonPrimitive(model.modelId))
                                 put("provider_id", JsonPrimitive(model.providerId))
-                                put("display_name", JsonPrimitive(displayName))
+put("display_name", JsonPrimitive(displayName))
                                 put("custom_alias", JsonPrimitive(alias))
+                            }
+                        }
+                        // ★★ v3.18.48：把启用中的自定义模型组当模型暴露出去 ★★
+                        //
+                        // 客户端（OpenAI SDK / Cherry Studio / 自研前端）只能从 /v1/models 里选模型，
+                        // 组名不出现的话用户根本没法在客户端里选到 ai001 这种组。
+                        // owned_by 标记为 group，便于前端区分「组」与「真实模型」。
+                        for (group in com.qtwl.gateway.data.model.ModelGroupStore.enabledGroups()) {
+                            // 组成员需在当前 key 的白名单可见范围内，否则不该暴露（暴露了也调不通）
+                            val visible = group.routeKeys.count { rk -> models.any { it.routeKey == rk } }
+                            if (visible <= 0) continue
+                            modelList += buildJsonObject {
+                                put("id", JsonPrimitive(group.name))
+                                put("object", JsonPrimitive("model"))
+                                put("owned_by", JsonPrimitive("group"))
+                                put("model_id", JsonPrimitive(group.name))
+                                put("raw_model_id", JsonPrimitive(group.name))
+                                put("provider_id", JsonPrimitive(0))
+                                put("display_name", JsonPrimitive("组 · ${group.name}"))
+                                put("member_count", JsonPrimitive(group.routeKeys.size))
                             }
                         }
                         // ★★ 加入 qtai-sj 虚拟模型（第三方APP也能选）★★
@@ -1526,6 +1546,8 @@ private suspend fun forwardRequest(call: ApplicationCall, database: AppDatabase)
         autoFailover = GatewayForegroundService.getAutoFailover(),
         lastGoodKey = sessionModelCache[sessionKey],
         visionModel = vision,
+        // ★ v3.18.48：把用户实际填的 model 名带进去，模型组才能被识别
+        requestedName = modelId,
     )
     val session = LiveSession(
         modelName = modelId,

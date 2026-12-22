@@ -111,6 +111,18 @@ val pipelineRunning: StateFlow<Boolean> = _pipelineRunning.asStateFlow()
 internal val _pipelineCountdown = MutableStateFlow(0)
 val pipelineCountdown: StateFlow<Int> = _pipelineCountdown.asStateFlow()
 
+/**
+ * 本轮测速进度（v3.18.48）
+ *
+ * 为什么单独拆出来：以前首页只显示「测速中: xxx」一行文字，
+ * 用户看不出「这一轮到底测了几个/还剩几个」，也容易把倒计时误以为是卡死。
+ * 现在 Round Done/Total 由引擎逐个推进，UI 直接渲染 `3/12`。
+ */
+internal val _pipelineRoundDone = MutableStateFlow(0)
+val pipelineRoundDone: StateFlow<Int> = _pipelineRoundDone.asStateFlow()
+internal val _pipelineRoundTotal = MutableStateFlow(0)
+val pipelineRoundTotal: StateFlow<Int> = _pipelineRoundTotal.asStateFlow()
+
 /**  qtai-sj 虚拟模型独立状态  */
 data class QtaiSjStatus(
     val available: Boolean = false,
@@ -506,29 +518,42 @@ class GatewayViewModel(
                             )
                         }
                     val keptKeys = kept.mapTo(mutableSetOf()) { it.selectionKey }
-                    // 新增：数据库里有、排行里没有的 → 以等待中插入
+                    // 新增：数据库里有、排行里没有的 → 直接「NEW 在线」（用户要求新增即在线）
                     val added = list.filter { it.routeKey !in keptKeys }.map { m ->
                         PipelineTestItem(
                             modelId = m.modelId,
                             modelName = m.customAlias.ifBlank { m.displayName },
                             providerId = m.providerId,
-                            status = PipelineStatusMark.WAIT + "等待中",
+                            status = PipelineStatusMark.NEW + "在线",
                             latencyMs = 0,
                             isCurrent = false
                         )
                     }
                     if (kept.isEmpty() && added.isEmpty()) emptyList() else kept + added
                 }
-                // 同步调度顺序：已测速的按延迟排前，未测速的排后
-                val ranked = _pipelineStatus.value
-                    .filter { PipelineStatusMark.isDone(it.status) }
-                    .sortedBy { it.latencyMs }
-                    .map { it.selectionKey }
-                com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
-                    ranked.ifEmpty { _pipelineStatus.value.map { it.selectionKey } }
-                savePipelineCache(_pipelineStatus.value)
+                // 同步调度顺序：统一口径（实测成功 → 未测 → 失败 → 待测），未测的不再抢占第 1 名
+                publishRankingOrder(_pipelineStatus.value)
             }
         }
+    }
+
+    /**
+     * 统一发布排行榜给调度器（v3.18.48）
+     *
+     * 旧代码在 4 个地方各写一份排序，口径不一致是「排行榜有问题」的根源。
+     * 现在全项目只走这一个函数。
+     */
+    internal fun publishRankingOrder(items: List<PipelineTestItem>) {
+        val ranked = items
+            .filter { PipelineStatusMark.isUsable(it.status) }
+            .sortedWith(
+                compareBy<PipelineTestItem> { PipelineStatusMark.rankBucket(it.status) }
+                    .thenBy { if (it.latencyMs <= 0L) Long.MAX_VALUE else it.latencyMs }
+            )
+            .map { it.selectionKey }
+        com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
+            ranked.ifEmpty { items.map { it.selectionKey } }
+        savePipelineCache(items)
     }
 
     // ==================== 网关服务状态 ====================
@@ -1134,19 +1159,13 @@ companion object {
                         modelId = model.modelId,
                         modelName = model.customAlias.ifBlank { model.displayName },
                         providerId = model.providerId,
-                        status = PipelineStatusMark.WAIT + "等待中",
+                        status = PipelineStatusMark.NEW + "在线",
                         latencyMs = 0,
                         isCurrent = false
                     )
                 }
                 _pipelineStatus.value = merged
-                val rankedKeys = merged
-                    .filter { PipelineStatusMark.isDone(it.status) }
-                    .sortedBy { it.latencyMs }
-                    .map { it.selectionKey }
-                com.qtwl.gateway.gateway.GatewayScheduler.pipelineSortedModelKeys =
-                    rankedKeys.ifEmpty { merged.map { it.selectionKey } }
-                savePipelineCache(merged)
+                publishRankingOrder(merged)
             }
         }
         // ★★ 初始化时检查自动故障转移是否已开启，若是则自动启动接力测速 ★★
@@ -3324,17 +3343,33 @@ fun clearChatError() {
 
     // ==================== 流水线接力测速 ====================
 
-/** 启动流水线测速（全自动循环模式，每间隔连续循环一轮） */
+/** 启动流水线测速（全自动循环模式，每间隔连续循环一轮）
+     *
+     * v3.18.48：以前的守卫 `if (_pipelineRunning.value && isRunning()) return` 有个坑——
+     * 一轮测完进入倒计时时 `_pipelineRunning` 被置 false、但 `isRunning()` 仍是 true，
+     * 用户点「启动」会命中守卫直接 return，表现成「点了没反应」。
+     * 现在只以引擎内部状态 isRunning() 为准，并且点击后立刻把 UI 状态拉成运行中。
+     */
     fun startPipelineTest() {
-        // ★★ v3.18.37：后台测速引擎统一管理循环（服务常驻期间 UI 关闭也持续跑）★★
-        if (_pipelineRunning.value && com.qtwl.gateway.service.PipelineSpeedRunner.isRunning()) return
+        if (com.qtwl.gateway.service.PipelineSpeedRunner.isRunning()) {
+            // 引擎已在跑：只校正 UI 状态（可能因倒计时被误置 false）
+            _pipelineRunning.value = true
+            return
+        }
+        _pipelineProgress.value = 0f
+        _pipelineRoundDone.value = 0
         com.qtwl.gateway.service.PipelineSpeedRunner.start(database)
+        _pipelineRunning.value = true
     }
+
     fun stopPipelineTest() {
         // ★★ v3.18.37：委托后台测速引擎停止 ★★
         com.qtwl.gateway.service.PipelineSpeedRunner.stop()
         _pipelineRunning.value = false
         _pipelineCountdown.value = 0
+        _pipelineProgress.value = 0f
+        _pipelineRoundDone.value = 0
+        _pipelineRoundTotal.value = 0
         refreshQtaiSjStatus()
     }
     /**  刷新 qtai-sj 虚拟模型状态（基于测速排行） */

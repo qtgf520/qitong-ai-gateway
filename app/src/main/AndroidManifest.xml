@@ -67,6 +67,13 @@
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- ★ 线上网关网页管理（v3.18.48）：独立 Activity 承载 WebView，彻底规避 Dialog 浮动窗口爆闪 -->
+        <activity
+            android:name=".ui.screens.RemoteWebActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.MyApplication" />
         <!-- 网关前台服务 -->
         <service
             android:name=".service.GatewayForegroundService"

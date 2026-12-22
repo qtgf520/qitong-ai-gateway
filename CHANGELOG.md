@@ -1,9 +1,76 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-12-12
+> 最后更新：2026-12-22
 ---
-## 🔄 v3.18.47（正式发布）
+## 🔄 v3.18.48（正式发布）
+> 主题：**10 条清单集中修复：网页管理爆闪终极方案 + 多 key 并发组网 + 模型组路由**
+
+### 🎯 一、网页管理爆闪（第 4 代方案 / 结构性根治）
+前三代全部误判，逐层排除后定论：
+| 版本 | 判断 | 结果 |
+|---|---|---|
+| v3.18.42 | Compose 树重建 | ❌ 仍闪 |
+| v3.18.43/44 | 尺寸抖动 | ❌ 仍闪 |
+| v3.18.45 | 宿主 `layerBackdrop` 毛玻璃逐帧采样 | ❌ 用户实测仍爆闪 |
+| **v3.18.48** | **`android.app.Dialog` 本身** | ✅ 结构性根治 |
+
+根因：`Dialog` 是 **floating window**，配 `FLAG_LAYOUT_NO_LIMITS` + `setLayout(MATCH_PARENT, MATCH_PARENT)` 后窗口尺寸由系统反复协商，进度条 2dp 槽位 VISIBLE↔INVISIBLE、软键盘弹出、滚动条出现——任何一次内容变化都会触发**窗口级**重测量/重定位/重绘 → 爆闪。这是 Dialog 固有特性，改布局只能减轻不能消除。
+
+修法：
+- 新建 `ui/screens/RemoteWebActivity.kt`（`ComponentActivity` + 原生 `LinearLayout`：56dp 顶栏 / 恒 2dp `ProgressBar` 只切 visibility / `FrameLayout` + `WebView`）
+- **明确移除 `FLAG_LAYOUT_NO_LIMITS`**（注释里写明它是 Dialog 版爆闪的帮凶）
+- `window` 只设深色背景 + `SOFT_INPUT_ADJUST_RESIZE`
+- `onBackPressedDispatcher` 回调：`canGoBack() ? goBack() : finish()`
+- `AndroidManifest.xml` 注册：`exported=false` / `launchMode=singleTop` / `configChanges=orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize`（转屏不重建，不重新加载页面）
+- `RemoteWebAdminScreen.kt` 退化为 **57 行纯启动器**：`LaunchedEffect(site.id)` 内 `startActivity(...)` 后立刻 `currentOnBack()`，让上层把 `webSite` 置 null，组合立即退出，**杜绝两层叠加**
+
+判据：Activity 窗口是全屏非浮动窗口，尺寸由 WindowManager 一次性给定，内容变化不触发窗口重测量，且与 Compose 渲染管线完全解耦 —— 结构上不可能再爆闪。
+
+### ⚡ 二、多 key 并发不再串行（需求 8 真因）
+用户反馈：「多 key 调用时，不妨碍大模型正常新提交，不是接着上一个在工作」。
+
+真因不在密钥轮转（`KeyPoolManager` 轮转 + 冷却 429→60s/401,403→600s/402→300s/5xx→30s/网络→15s，并发安全），也不在限流器（`ProviderRateLimiter` 60s 滑动窗口 RPM + inflight 计数 + 25s 排队上限），而在 **`UpstreamClient` 的 OkHttpClient 从未调用 `.dispatcher(...)`**，因此吃 OkHttp 默认 `maxRequestsPerHost = 5`；`ConnectionPool(5, 30s)` 也只有 5 条连接。网关所有上游请求多打在同一 host，**第 6 个并发请求必然排队等前面跑完** —— 这就是用户说的"接着上一个在工作"。
+
+修法：新增常量 `MAX_REQUESTS=128` / `MAX_REQUESTS_PER_HOST=64` / `CONNECTION_POOL=64`，新增 `tuneDispatcher(builder)` 构造 `okhttp3.Dispatcher` 设置两项上限后 `builder.dispatcher(...)`；`createClient()`（走代理）与 `createDirectClient()`（直连）**两个客户端都改**，否则模型级 `useProxy=false` 时仍会被 5 并发卡住。上限不设 `Int.MAX_VALUE`，避免 429 风暴时内存暴涨。
+
+### 🗂 三、模型组（组路由，需求 9）
+用户需求：「组多选可以，通过比如自定义 ai001 调用他时只跑对应他的模型」。
+
+- 新增 `data/model/ModelGroup.kt`：`@Serializable data class ModelGroup(name, routeKeys, enabled)` + `object ModelGroupStore`（SharedPreferences `"model_groups"/"groups_json"` + `@Volatile cache` + `synchronized` 双检）；API：`all()` / `enabledGroups()` / `find()`(大小写不敏感) / `nameTaken()` / `replaceAll()`(去空名、`distinct routeKeys`、`distinctBy{name.lowercase()}`) / `upsert()` / `remove()` / `pruneToValidKeys()` / `invalidate()`
+- **刻意不建 Room 表**（理由写在文件头）：升 version 10→11 手写 Migration 一旦失败，`fallbackToDestructiveMigration()` 会清库，代价远高于收益；组数据只有几十条，全量读内存即可
+- 解析优先级（`GatewayModels.resolve()`）：①精确路由键 `p<pid>-<mid>` ②`customAlias` ③**组名** ④裸 `modelId`。组名排在裸 id 之前 —— 组是用户显式命名的意图，否则裸 id 撞车会让组被悄悄旁路
+- `chatAttempts(...)` 新增末位参数 `requestedName: String? = null`；命中组名且非 `forcedKeys` 时，按 `rankedKeys` 索引对组内成员排序、`lastGoodKey` 优先；**组内无可用模型则 `return emptyList()`，绝不外溢到全局故障转移池**（这是「只跑对应他的模型」的硬保证）
+- `/v1/models` 追加组条目：`owned_by="group"` / `provider_id=0` / `display_name="组 · {name}"` / `member_count`；成员须在当前 key 白名单内且 `visible > 0`
+- UI：模型页新增「＋ 多选建组」，`Checkbox` 多选卡片 → 命名 → 校验（空名 / `nameTaken` / 与 `models` 的 alias·modelId·routeKey 冲突）→ `supportingText` 动态提示「调用时 `model="ai001"` 只在该组的 N 个模型里跑」；已有组以 `FilterChip` 展示，点击即删除
+
+### 🏷 四、服务商卡片标题改用自定义ID（需求 5）
+此前 `ProviderCard` 标题写死 `"P${provider.id}·${name}"`，用户填的自定义 ID **根本没被使用**（`GatewayForegroundService.getProviderCustomId()` 只在别处调用）。
+
+- 新增 `providerDisplayTitle(provider)`：取 customId，空则回退数据库 id，统一补 `P` 前缀（已含 P 不重复）
+- 左侧由 `Row` 改 `Column(weight 1f)`：标题 `maxLines=1` + `Ellipsis`，状态标签移到标题下方（间距 2dp），6 个操作按钮（▲▼ 30dp、🔴/🟢/Sync/Edit/Delete 36dp）不再把标题挤到百来 dp
+- 添加/编辑对话框 customId 输入框 label 由超长 `"自定义ID（pID显示用，留空=用数据库ID）"` 缩短为 `"自定义ID"`，长说明移入 `supportingText`
+
+### 🔌 五、代理设置入口恢复可见（需求 6）
+`DataManagementScreen.kt` 原入口是 40dp 高、内容仅 `"🔌"` 的半透明 Surface，**需 3 秒内连点 3 次**才 `showProxyConfig()` —— 功能没删，但隐蔽到没人找得到。
+
+改为标准 `OutlinedButton(fillMaxWidth)` + `Icon(Icons.Default.Settings)` + `Text("代理设置"/"Proxy settings")`，并附注释留档。同时删除不再引用的 `clickCount` / `lastClickTime`。
+
+### 🐛 六、`StatusMark.strip()` 补 NEW 前缀剥离
+此前 `[NEW]` 标记会原样显示在 UI 上，现增加 `status.startsWith(NEW) -> status.removePrefix(NEW).trim()` 分支。
+
+### ✅ 验证结果
+| 项 | 结果 |
+|---|---|
+| `:app:compileFormalDebugKotlin` | **BUILD SUCCESSFUL / EXIT=0**（仅 warning） |
+| `:app:assembleFormalRelease` + `:app:assembleCsRelease` | **BUILD SUCCESSFUL in 4m 9s / EXIT=0** |
+| APK 条目数 | 501（formal 50212183 B / cs 50212191 B） |
+| 关键文件 | `AndroidManifest.xml` + `resources.arsc` = 2 |
+| 签名 | `apksigner verify` 正式版与测试版均 **CS_RC=0**；证书 SHA-256 `c3f6f55c01b0b84141ffd454b87bc5e3211aa945db3a58cf016d62bcb976e43f`（与 qitong.jks 一致） |
+| 版本号 | 正式 `com.qtwl.gateway` vC=237 / 3.18.48；测试 `com.qtwl.gateway.cs` vC=237 / **3.18.48-1** |
+| 落盘 | `/sdcard/Download/QiTongGateway/QiTongGateway-v3.18.48.apk` + `-cs.apk` |
+
+---
 > 主题：**合入上游 6 个提交（模型路由/流式中继/Android 7 兼容/JVM 测试）+ 升版本发布**
 
 ### 🔀 一、拉取合并上游更新
