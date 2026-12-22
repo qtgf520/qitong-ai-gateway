@@ -1743,7 +1743,8 @@ fun AboutScreen(viewModel: GatewayViewModel = viewModel(factory = GatewayViewMod
     }
 
     Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // v3.18.49：子页面在 MainScreen 悬浮胶囊底栏下方也需留白 96dp
+        Column(modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(bottom = 96.dp).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(localizedText("ℹ️ 关于我们", "ℹ️ About us"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text("QiTong APP v$appVersion - " + localizedText("AI 网关管理工具", "AI gateway management tool"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.height(8.dp))

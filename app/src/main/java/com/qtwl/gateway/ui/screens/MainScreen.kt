@@ -1674,7 +1674,9 @@ private fun AddProviderDialog(
             Text(tr("add_provider"), fontWeight = FontWeight.Bold)
         },
         text = {
+            // v3.18.48：内容过多时允许滚动，避免按钮被压没
             Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // 服务商名称
@@ -1894,7 +1896,9 @@ private fun EditProviderDialog(
             Text(tr("edit_provider"), fontWeight = FontWeight.Bold)
         },
         text = {
+            // v3.18.48：内容过多时允许滚动，避免按钮被压没
             Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedTextField(
