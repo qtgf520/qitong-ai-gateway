@@ -48,7 +48,8 @@ class AgentExecutor(
 ) {
 
     companion object {
-        fun defaultTools(): List<AgentTool> = BuiltinTools.all() + NetworkTools.all()
+        fun defaultTools(): List<AgentTool> =
+            BuiltinTools.all() + NetworkTools.all() + RemoteMcpTools.all()
     }
 
     private val json = Json {

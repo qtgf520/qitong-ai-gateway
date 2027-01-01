@@ -8,6 +8,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Logout
@@ -64,6 +65,8 @@ fun RemoteSitesScreen(
     var remoteStatus by remember { mutableStateOf<RemoteClient.RemoteStatus?>(null) }
     // ★ v3.18.42「打开」= 直接进入该站网页管理
     var webSite by remember { mutableStateOf<RemoteSite?>(null) }
+    // ★ v3.18.52 MCP 控制台（动态发现线上全部能力）
+    var mcpSite by remember { mutableStateOf<RemoteSite?>(null) }
 
     fun reload() { sites = client.loadSites() }
 
@@ -299,6 +302,12 @@ fun RemoteSitesScreen(
                                     Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text(localizedText("打开管理", "Open admin"))
+                                }
+                                // ★ v3.18.52 MCP 控制台：动态发现并调用线上全部能力
+                                TextButton(onClick = { mcpSite = site }) {
+                                    Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(localizedText("MCP", "MCP"))
                                 }
                                 TextButton(onClick = {
                                     // 展开/收起该站的原生面板（状态/服务商/模型）
@@ -564,6 +573,12 @@ fun RemoteSitesScreen(
     webSite?.let { ws ->
         androidx.activity.compose.BackHandler { webSite = null }
         RemoteWebAdminScreen(site = ws, onBack = { webSite = null })
+    }
+
+    // ---------- ★ v3.18.52 MCP 控制台 ----------
+    mcpSite?.let { ms ->
+        androidx.activity.compose.BackHandler { mcpSite = null }
+        RemoteMcpScreen(site = ms, onBack = { mcpSite = null })
     }
 }
 

@@ -52,6 +52,7 @@ object AgentToolBridge {
         val tools = mutableListOf<AgentTool>()
         tools += BuiltinTools.all()
         tools += NetworkTools.all(useProxy)
+        tools += com.qtwl.gateway.agent.RemoteMcpTools.all()
         // 技能工具依赖数据库，这里不主动加载，避免在非主线程查库
         // 如需启用，可在此追加 SkillTools.all()
 

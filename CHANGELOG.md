@@ -1,7 +1,38 @@
 # 綦桐AI网关 完整更新日志
 > 包名：com.qtwl.gateway
 > 签名证书：qitong.jks (别名: qitong)
-> 最后更新：2026-12-23
+> 最后更新：2027-01-01
+---
+## 🔥 v3.18.52（正式发布）
+> 主题：**线上网关 MCP 全能力直连 —— APP 可操控线上全部业务，线上新能力自动同步可见**
+
+### 🔌 一、需求：把线上直接对接 APP，通过 MCP 线性同步线上数据
+**用户原话**：「把线上直接对接 APP，可以直接通过 mcp 线性同步线上数据，直接打通 APP 可操控线上所有业务」
+
+### 🔍 二、先查证再动手（不凭猜）
+1. 线上网关容器 `qitong-ai-gateway` 运行 v1.318.20，healthy。
+2. jar 里确实有 `http/McpServer.class` + `McpAuth.class`。
+3. 线上源码 `Main.kt` 挂载 `post("/mcp")` + `get("/mcp")`，JSON-RPC 2.0 单端点，支持 `initialize` / `tools/list` / `tools/call`。
+4. 实测 `https://ai.jili5.cn/mcp` 外部可达：GET 返回端点说明，POST `initialize` 返回 protocolVersion 2024-11-05，匿名 `tools/list` 返回 38 个只读工具。
+
+### 🔐 三、鉴权机制（本项目踩坑重点）
+`resolveMcpAuth` 只认三种凭证：① 6 位纯数字账号授权码；② `sk-` 开头且 enabled 的网关 API Key；③ 不带凭证 → 匿名只读降级（写类工具一律拒绝）。
+**APP 现有的会话 token 不被 /mcp 识别**，所以链路是：
+`会话 token → POST /api/mcp/tokens 换 6 位授权码 → 用授权码调 /mcp`，码按站点缓存在 prefs，失效自动重取。
+实测差距：**匿名 38 个只读工具 / 带授权码 164 个（管理员全权限）**。
+
+### 📦 四、改动清单（4 个新文件 + 5 处接入）
+- 新增 `remote/RemoteMcpClient.kt`（338 行）：probe / initialize / listTools / callTool / ensureCode / rotateCode
+- 新增 `ui/screens/RemoteMcpScreen.kt`（397 行）：MCP 控制台（连接状态、搜索、只读可写徽章、参数对话框执行回显）
+- 新增 `agent/RemoteMcpTools.kt`（110 行）：给云端模型的 `remote_mcp` 工具
+- `utils/AgentTools.kt`：BUILTIN 加 `remote_mcp` + 实现 `runRemoteMcp()`（本地模型链路）
+- `agent/AgentExecutor.kt`、`utils/AgentToolBridge.kt`：defaultTools / 桥接层追加 RemoteMcpTools
+- `ui/screens/RemoteSitesScreen.kt`：每站加 MCP 入口按钮 + 状态 + 页面跳转 + Build 图标 import
+- `app/build.gradle.kts`：vC 240→241，versionName 3.18.51→3.18.52（cs 轨 3.18.52-1）
+
+### 💡 五、设计取舍：为什么是「1 个工具 + 2 个动作」而不是 164 个工具
+线上能力会持续增长，逐个硬编码进 APP 的工具表等于永远追不上；且本地小模型上下文只有 4K~8K，164 个工具定义直接撑爆提示词、放大模型瞎编概率。改成两步式（先 `action=list` 看有什么，再 `action=call` 精准调用），准确率与可维护性都高。
+
 ---
 ## 🔥 v3.18.51（正式发布）
 > 主题：**测速全失败根因修复（代理绕过）+ 测速错误可读化与自动诊断 + 模型组多选编辑/启用开关/组内测速**

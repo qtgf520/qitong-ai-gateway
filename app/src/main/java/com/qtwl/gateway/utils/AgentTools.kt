@@ -2,6 +2,7 @@ package com.qtwl.gateway.utils
 
 import android.os.Build
 import com.qtwl.gateway.agent.AgentGuard
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -103,6 +104,16 @@ object AgentTools {
             name = "current_time",
             desc = "获取当前日期和时间",
             params = emptyMap()
+        ),
+        ToolDef(
+            name = "remote_mcp",
+            desc = "操控线上网关（MCP）：可查状态/用量/模型/测速，也可改配置。action=list 先看线上有哪些能力；action=call 执行，需 name=工具名，args=参数（k=v 用逗号分隔）",
+            params = mapOf(
+                "action" to "list=列出线上全部能力；call=调用某个能力",
+                "name" to "action=call 时的能力名（如 gateway_status、speed_ranking）",
+                "args" to "可选，参数串，形如 kb_ids=3,query=报销",
+                "site" to "可选，指定线上站点名（不填则用第一个已登录站点）"
+            )
         ),
         ToolDef(
             name = "run_shell",
@@ -361,6 +372,7 @@ object AgentTools {
                 "run_shell" -> runShell(a["cmd"].orEmpty(), a["timeout"])
                 "run_script" -> runScript(a["content"].orEmpty(), a["path"], a["timeout"])
                 "run_background" -> runBackground(a["cmd"].orEmpty(), a["log"])
+                "remote_mcp" -> runRemoteMcp(a["action"].orEmpty(), a["name"].orEmpty(), a["args"].orEmpty(), a["site"].orEmpty())
                 else -> {
                     // ★ 回退到 AgentTool 完整工具集（BuiltinTools + NetworkTools）
                     //   这样本地模型也能用 calculate / convert_unit / http_request /
@@ -497,6 +509,64 @@ object AgentTools {
      * 用于启动常驻进程（本地服务器、长时间任务）。
      * 不做超时管理——进程的生命周期由用户或后续命令负责。
      */
+    /**
+     * ★ v3.18.52 操控线上网关（MCP）
+     *
+     * 为什么做成「一个工具 + 两个动作」而不是把线上 38 个能力全塞进工具列表：
+     *   · 本地小模型上下文只有 4K~8K，38 个工具定义直接撑爆提示词
+     *   · 线上能力还会持续增加，逐一硬编码等于永远追不上
+     * 所以这里做成「先问清单、再按名调用」的两步式：
+     *   action=list  → 拉 tools/list，把能力清单回给模型
+     *   action=call  → 用 BufferedReader 拿到的名字去 tools/call
+     *
+     * 站点选择：不指定 site 时用第一个已登录站点（常规场景只有一个）。
+     */
+    private fun runRemoteMcp(actionRaw: String, nameRaw: String, argsRaw: String, siteRaw: String): String {
+        return try {
+            val client = com.qtwl.gateway.remote.RemoteMcpClient()
+            val rc = com.qtwl.gateway.remote.RemoteClient()
+            val sites = rc.loadSites()
+            if (sites.isEmpty()) {
+                return "错误：还没有添加线上站点。请到「设置 → 远程站点」添加并登录。"
+            }
+            val site = if (siteRaw.isNotBlank()) {
+                sites.firstOrNull { it.name.contains(siteRaw) || it.normalizedBase().contains(siteRaw) }
+                    ?: return "错误：找不到站点「$siteRaw」。可用站点：${sites.joinToString("、") { it.name.ifBlank { it.normalizedBase() } }}"
+            } else {
+                sites.firstOrNull { it.token.isNotBlank() }
+                    ?: return "错误：没有已登录的站点。请先到「设置 → 远程站点」登录。"
+            }
+            val action = actionRaw.trim().lowercase()
+            if (action == "list" || action.isBlank()) {
+                val r = runBlocking { client.listTools(site) }
+                return r.fold(
+                    onSuccess = { list ->
+                        if (list.isEmpty()) "线上未返回任何能力（可能是授权码申请失败或 MCP 已被管理员关闭）"
+                        else "线上共 ${list.size} 个能力：\n" + list.joinToString("\n") { t ->
+                            val tag = if (t.readOnly) "[只读]" else "[可写]"
+                            "$tag ${t.name} — ${t.description.take(50)}"
+                        }
+                    },
+                    onFailure = { "错误：${it.message ?: "拉取能力清单失败"}" }
+                )
+            }
+            if (action != "call") return "错误：action 只能是 list 或 call"
+            if (nameRaw.isBlank()) return "错误：action=call 时必须提供 name（能力名）"
+
+            // args 形如 "kb_ids=3,query=报销" → Map
+            val args = mutableMapOf<String, String>()
+            argsRaw.split(",").forEach { seg ->
+                val k = seg.substringBefore("=").trim()
+                val v = seg.substringAfter("=", "").trim()
+                if (k.isNotBlank() && v.isNotBlank()) args[k] = v
+            }
+            val r = runBlocking { client.callTool(site, nameRaw.trim(), args) }
+            if (r.ok) r.text else "错误：${r.error.ifBlank { "调用失败" }}"
+        } catch (e: Throwable) {
+            "错误：${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     private fun runBackground(cmdRaw: String, logRaw: String?): String {
         val cmd = cmdRaw.trim()
         if (cmd.isEmpty()) return "错误：缺少 cmd 参数"
