@@ -205,17 +205,16 @@ class RemoteMcpClient(private val context: Context = GatewayApplication.getInsta
 
     /**
      * 发一条 JSON-RPC 到 /mcp。
-     * 授权码优先，没有就用 sk- API Key，再没有就是匿名只读。
+     *
+     * ★ v3.18.55 支持「绑定头 key」：
+     *   用户可在站点配置里指定任意请求头（默认头名 X-MCP-Token），
+     *   线上 resolveMcpAuth 会按顺序取 X-MCP-Token → Authorization Bearer → query code，
+     *   所以填 6 位授权码或 sk- API Key 都能直接生效，不必再走「会话 token 换码」。
+     *   未填写时回退老流程：会话 token 申请 6 位码 → 用码调 MCP。
      */
     private suspend fun rpc(site: RemoteSite, method: String, params: JsonObject? = null): JsonObject? =
         withContext(Dispatchers.IO) {
             val url = site.normalizedBase() + "/mcp"
-            val code = ensureCode(site)
-            val auth = when {
-                !code.isNullOrBlank() -> code
-                site.token.startsWith("sk-") -> site.token
-                else -> ""
-            }
             val payload = buildJsonObject {
                 put("jsonrpc", JsonPrimitive("2.0"))
                 put("id", JsonPrimitive(1))
@@ -226,7 +225,7 @@ class RemoteMcpClient(private val context: Context = GatewayApplication.getInsta
                 val b = Request.Builder().url(url)
                     .header("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                if (auth.isNotBlank()) b.header("Authorization", "Bearer $auth")
+                applyAuth(b, site)
                 http.newCall(b.build()).execute().use { r ->
                     val raw = r.body?.string() ?: ""
                     if (r.code !in 200..299) {
@@ -241,6 +240,81 @@ class RemoteMcpClient(private val context: Context = GatewayApplication.getInsta
                 null
             }
         }
+
+    /**
+     * 给 MCP 请求挂鉴权。
+     * 优先级：① 用户绑定的自定义头 → ② 会话 token 换来的 6 位授权码 → ③ 站点自身 sk- key → ④ 匿名只读
+     */
+    private suspend fun applyAuth(b: Request.Builder, site: RemoteSite) {
+        val hdrName = site.mcpHeaderName.trim().ifBlank { "X-MCP-Token" }
+        val hdrValue = site.mcpHeaderValue.trim()
+        if (hdrValue.isNotBlank()) {
+            // Authorization 头必须是 Bearer 形式，否则线上解析不到
+            val v = if (hdrName.equals("Authorization", true) && !hdrValue.startsWith("Bearer ", true))
+                "Bearer $hdrValue" else hdrValue
+            b.header(hdrName, v)
+            // 兜底：如果用户填的是 6 位码或 sk- key，再补一份标准 Authorization，
+            // 免得头名写错（比如写成 X-Mcp-Key）线上直接当匿名。
+            val bare = hdrValue.removePrefix("Bearer ").removePrefix("bearer ").trim()
+            if (!hdrName.equals("Authorization", true) &&
+                (bare.length == 6 && bare.all { it.isDigit() } || bare.startsWith("sk-"))) {
+                b.header("Authorization", "Bearer $bare")
+            }
+            return
+        }
+        val code = ensureCode(site)
+        val auth = when {
+            !code.isNullOrBlank() -> code
+            site.token.startsWith("sk-") -> site.token
+            else -> ""
+        }
+        if (auth.isNotBlank()) b.header("Authorization", "Bearer $auth")
+        if (!code.isNullOrBlank()) b.header("X-MCP-Token", code)
+    }
+
+    /** 当前站点是否绑定了自定义 MCP 头（给 UI 显示用） */
+    fun hasHeaderBinding(site: RemoteSite): Boolean = site.mcpHeaderValue.trim().isNotBlank()
+
+    /**
+     * ★ v3.18.55 通过 MCP 拉线上模型清单。
+     *
+     * 线上沙盒工具 model_get_all 走 SkillExecutor "600008"，返回的是人类可读文本：
+     *   📋 模型列表（12个）：
+     *     · gpt-4o
+     *     · deepseek-chat
+     * 这里把 "· xxx" 逐行抽出来还原成结构化清单。
+     * 好处：即使站点的会话 token 过期（REST /api/models 401），
+     * 只要绑定了 MCP 头 key 就仍能拿到模型列表。
+     */
+    suspend fun fetchModelsViaMcp(site: RemoteSite): Result<List<String>> = withContext(Dispatchers.IO) {
+        val r = callTool(site, "model_get_all")
+        if (!r.ok) return@withContext Result.failure(Exception(r.error.ifBlank { "MCP 获取模型失败" }))
+        val list = r.text.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("·") }
+            .map { it.removePrefix("·").trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toList()
+        if (list.isEmpty() && !r.text.contains("暂无模型")) {
+            return@withContext Result.failure(Exception("MCP 返回内容无法解析：${r.text.take(120)}"))
+        }
+        Result.success(list)
+    }
+
+    /** 通过 MCP 拉线上服务商清单（provider_get_all） */
+    suspend fun fetchProvidersViaMcp(site: RemoteSite): Result<List<String>> = withContext(Dispatchers.IO) {
+        val r = callTool(site, "provider_get_all")
+        if (!r.ok) return@withContext Result.failure(Exception(r.error.ifBlank { "MCP 获取服务商失败" }))
+        val list = r.text.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("·") }
+            .map { it.removePrefix("·").trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toList()
+        Result.success(list)
+    }
 
     /**
      * 动态发现线上全部工具。

@@ -626,6 +626,9 @@ private fun RemoteSiteDialog(
     var needTotp by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf("") }
+    // ★ v3.18.55 MCP 头 Key（可选：不填走自动换码）
+    var mcpHeaderName by remember { mutableStateOf(initial?.mcpHeaderName.orEmpty().ifBlank { "X-MCP-Token" }) }
+    var mcpHeaderValue by remember { mutableStateOf(initial?.mcpHeaderValue.orEmpty()) }
 
     fun doLogin() {
         scope.launch {
@@ -637,7 +640,9 @@ private fun RemoteSiteDialog(
                     name = name.trim(),
                     baseUrl = baseUrl.trim(),
                     username = username.trim(),
-                    password = password
+                    password = password,
+                    mcpHeaderName = mcpHeaderName.trim(),
+                    mcpHeaderValue = mcpHeaderValue.trim()
                 )
                 if (site.normalizedBase().isBlank()) {
                     msg = "❌ " + localizedText("请填写网关地址", "Please enter gateway address")
@@ -712,6 +717,19 @@ private fun RemoteSiteDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+                // ★ v3.18.55 MCP 头 Key（可选）
+                OutlinedTextField(
+                    value = mcpHeaderName, onValueChange = { mcpHeaderName = it.trim() }, singleLine = true,
+                    label = { Text(localizedText("MCP 头名称（可选）", "MCP header name (optional)")) },
+                    placeholder = { Text("X-MCP-Token") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = mcpHeaderValue, onValueChange = { mcpHeaderValue = it }, singleLine = true,
+                    label = { Text(localizedText("MCP 头 Key（6 位授权码 / sk- Key，可选）", "MCP header key (optional)")) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 if (msg.isNotBlank()) {
                     Text(
                         msg,
@@ -739,7 +757,9 @@ private fun RemoteSiteDialog(
                 client.upsertSite(
                     (initial ?: RemoteSite()).copy(
                         name = name.trim(), baseUrl = baseUrl.trim(),
-                        username = username.trim(), password = password
+                        username = username.trim(), password = password,
+                        mcpHeaderName = mcpHeaderName.trim(),
+                        mcpHeaderValue = mcpHeaderValue.trim()
                     )
                 )
                 onSaved()

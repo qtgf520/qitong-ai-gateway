@@ -7,6 +7,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -14,8 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.qtwl.gateway.remote.RemoteClient
 import com.qtwl.gateway.remote.RemoteMcpClient
 import com.qtwl.gateway.remote.RemoteSite
 import com.qtwl.gateway.utils.localizedText
@@ -52,6 +56,10 @@ fun RemoteMcpScreen(
 ) {
     val scope = rememberCoroutineScope()
     val client = remember { RemoteMcpClient() }
+    val remoteClient = remember { RemoteClient() }
+
+    // ★ v3.18.55 站点可编辑（改 MCP 头 key 后立刻用新站点重连，不必退出重进）
+    var curSite by remember(site.id) { mutableStateOf(site) }
 
     var probe by remember { mutableStateOf<RemoteMcpClient.McpProbe?>(null) }
     var handshake by remember { mutableStateOf("") }
@@ -62,11 +70,17 @@ fun RemoteMcpScreen(
     var calling by remember { mutableStateOf<RemoteMcpClient.McpTool?>(null) }
     var lastResult by remember { mutableStateOf("") }
 
-    /** 首次进入：探活 + 拿工具清单 */
-    LaunchedEffect(site.id) {
+    // ★ v3.18.55 头 key 绑定对话框
+    var showHeaderDialog by remember { mutableStateOf(false) }
+    // ★ v3.18.55 通过 MCP 拉线上模型的进度/结果
+    var modelLoading by remember { mutableStateOf(false) }
+    var modelMsg by remember { mutableStateOf("") }
+    var mcpModels by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    suspend fun loadAll(s: RemoteSite) {
         loading = true
         try {
-            val p = client.probe(site)
+            val p = client.probe(s)
             probe = p
             if (!p.supported) {
                 msg = localizedText(
@@ -74,9 +88,9 @@ fun RemoteMcpScreen(
                     "No MCP endpoint: ${p.message}"
                 )
             } else {
-                val init = client.initialize(site)
+                val init = client.initialize(s)
                 if (init.ok) handshake = init.text
-                val r = client.listTools(site)
+                val r = client.listTools(s)
                 tools = r.getOrNull() ?: emptyList()
                 msg = if (r.isSuccess) {
                     localizedText("发现 ${tools.size} 个线上能力", "Found ${tools.size} capabilities")
@@ -92,6 +106,11 @@ fun RemoteMcpScreen(
         } finally {
             loading = false
         }
+    }
+
+    /** 首次进入：探活 + 拿工具清单 */
+    LaunchedEffect(site.id) {
+        loadAll(curSite)
     }
 
     val filtered = remember(tools, query) {
@@ -125,22 +144,16 @@ fun RemoteMcpScreen(
                     }
                 },
                 actions = {
+                    // ★ v3.18.55 头 key 绑定入口
+                    IconButton(onClick = { showHeaderDialog = true }) {
+                        Icon(
+                            androidx.compose.material.icons.Icons.Default.Lock,
+                            contentDescription = localizedText("绑定头 Key", "Header key")
+                        )
+                    }
                     IconButton(onClick = {
                         scope.launch {
-                            loading = true
-                            try {
-                                val r = client.listTools(site)
-                                tools = r.getOrNull() ?: tools
-                                msg = if (r.isSuccess) {
-                                    localizedText("已刷新，${tools.size} 个能力", "Refreshed, ${tools.size}")
-                                } else {
-                                    "❌ " + (r.exceptionOrNull()?.message ?: "")
-                                }
-                            } catch (e: Throwable) {
-                                msg = "❌ ${e.message}"
-                            } finally {
-                                loading = false
-                            }
+                            loadAll(curSite)
                         }
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = localizedText("刷新", "Refresh"))
@@ -196,6 +209,95 @@ fun RemoteMcpScreen(
                         }
                         if (msg.isNotBlank()) {
                             Text(msg, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            // ---------- ★ v3.18.55 头 Key 绑定 + 通过 MCP 获取线上模型 ----------
+            item {
+                val hdrBound = client.hasHeaderBinding(curSite)
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    localizedText("🔑 MCP 头 Key 绑定", "🔑 MCP header key"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    if (hdrBound) {
+                                        curSite.mcpHeaderName.ifBlank { "X-MCP-Token" } + ": " +
+                                            maskSecret(curSite.mcpHeaderValue)
+                                    } else {
+                                        localizedText(
+                                            "未绑定（用登录 token 自动换 6 位授权码）",
+                                            "Not bound (auto code exchange)"
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hdrBound) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = { showHeaderDialog = true }) {
+                                Text(if (hdrBound) localizedText("修改", "Edit") else localizedText("绑定", "Bind"))
+                            }
+                        }
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    localizedText("📦 通过 MCP 获取线上模型", "📦 Fetch online models via MCP"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    localizedText(
+                                        "调线上 model_get_all 工具，token 过期也能拉（只要有头 key）",
+                                        "Calls model_get_all; works even if session token expired"
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                enabled = !modelLoading,
+                                onClick = {
+                                    scope.launch {
+                                        modelLoading = true
+                                        modelMsg = localizedText("⏳ 正在通过 MCP 获取…", "⏳ Fetching…")
+                                        mcpModels = emptyList()
+                                        val r = runCatching { client.fetchModelsViaMcp(curSite) }.getOrNull()
+                                        val list = r?.getOrNull().orEmpty()
+                                        if (list.isNotEmpty()) {
+                                            mcpModels = list
+                                            modelMsg = localizedText("✅ 获取到 ${list.size} 个模型", "✅ ${list.size} models")
+                                        } else {
+                                            modelMsg = "❌ " + (r?.exceptionOrNull()?.message ?: "获取失败")
+                                        }
+                                        modelLoading = false
+                                    }
+                                }
+                            ) {
+                                Text(localizedText("获取模型", "Fetch"))
+                            }
+                        }
+                        if (modelMsg.isNotBlank()) {
+                            Text(
+                                modelMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (modelMsg.startsWith("❌")) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (mcpModels.isNotEmpty()) {
+                            Text(
+                                mcpModels.take(40).joinToString("\n") { "· $it" } +
+                                    if (mcpModels.size > 40) "\n… 共 ${mcpModels.size} 个" else "",
+                                style = MaterialTheme.typography.labelSmall
+                            )
                         }
                     }
                 }
@@ -320,13 +422,115 @@ fun RemoteMcpScreen(
             onDismiss = { calling = null },
             onRun = { args ->
                 scope.launch {
-                    val r = client.callTool(site, tool.name, args)
+                    val r = client.callTool(curSite, tool.name, args)
                     lastResult = if (r.ok) r.text else "❌ " + r.error.ifBlank { "调用失败" }
                     calling = null
                 }
             }
         )
     }
+
+    // ---------- ★ v3.18.55 头 Key 绑定对话框 ----------
+    if (showHeaderDialog) {
+        McpHeaderDialog(
+            site = curSite,
+            onDismiss = { showHeaderDialog = false },
+            onSave = { name, value ->
+                val saved = remoteClient.upsertSite(
+                    curSite.copy(mcpHeaderName = name.trim(), mcpHeaderValue = value.trim())
+                )
+                curSite = saved
+                showHeaderDialog = false
+                msg = if (value.isBlank())
+                    localizedText("已解除头 Key 绑定", "Header key cleared")
+                else localizedText("✅ 已绑定头 Key，正在重连…", "✅ Header key bound, reconnecting…")
+                scope.launch { loadAll(saved) }
+            }
+        )
+    }
+}
+
+/** 把密钥打码，只留首尾（日志/界面都不允许出现完整 key） */
+private fun maskSecret(v: String): String {
+    val s = v.removePrefix("Bearer ").trim()
+    if (s.isBlank()) return ""
+    return if (s.length <= 8) "·".repeat(s.length)
+    else s.take(4) + "·".repeat(minOf(8, s.length - 8)) + s.takeLast(4)
+}
+
+/**
+ * ★ v3.18.55 MCP 头 Key 绑定对话框。
+ * 用户可填任意请求头名（默认 X-MCP-Token），值与线上 resolveMcpAuth 对应：
+ *   · 6 位纯数字 = 账号授权码（拿该账号权限）
+ *   · sk- 开头 = 网关 API Key（拿 owner 权限）
+ *   · 留空 = 走自动换码流程
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun McpHeaderDialog(
+    site: RemoteSite,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit
+) {
+    var name by remember { mutableStateOf(site.mcpHeaderName.ifBlank { "X-MCP-Token" }) }
+    var value by remember { mutableStateOf(site.mcpHeaderValue) }
+    var reveal by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(localizedText("🔑 MCP 头 Key 绑定", "🔑 MCP header key"), style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    localizedText(
+                        "填 6 位账号授权码（个人中心 → 账号授权码）或 sk- 网关 API Key。" +
+                            "绑定后每次 MCP 请求都会带上这个头，token 过期也能继续用。",
+                        "Enter the 6-digit account code or an sk- API key. It is sent with every MCP request."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it.trim() },
+                    singleLine = true,
+                    label = { Text(localizedText("头名称", "Header name")) },
+                    placeholder = { Text("X-MCP-Token") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    singleLine = true,
+                    label = { Text(localizedText("头值（授权码 / sk- Key）", "Header value")) },
+                    visualTransformation = if (reveal) VisualTransformation.None
+                    else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { reveal = !reveal }) {
+                            Text(if (reveal) localizedText("隐藏", "Hide") else localizedText("显示", "Show"))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(name, value) }) {
+                Text(localizedText("保存", "Save"))
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { onSave("", "") }) {
+                    Text(localizedText("解除绑定", "Clear"))
+                }
+                TextButton(onClick = onDismiss) { Text(localizedText("取消", "Cancel")) }
+            }
+        }
+    )
 }
 
 /**

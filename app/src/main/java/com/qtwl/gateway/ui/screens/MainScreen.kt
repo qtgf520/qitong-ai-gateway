@@ -1781,16 +1781,15 @@ private fun ProviderCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                // 左侧：标题独占一行（v3.18.48 修「自定义 P 显示被压缩」）
-                // 旧写法把标题和「已启用」标签挤在同一 Row 里，右侧还有 6 个按钮抢宽度，
-                // 小屏上标题只剩百来 dp，「P001·某服务商」直接被压成两行/省略号。
-                // 现在：标题单独一行 maxLines=1 + 省略号，状态标签移到标题右侧之外的第二行。
+                // 左侧：标题独占整行（★ v3.18.55 再改：右侧只留一个「⋮」菜单按钮，
+                // 旧的 7 个按钮（▲▼🔴🔍🔄✏️🗑）把标题挤到只剩「P5·日…」几个字。
+                // 现在标题能完整显示，「已启用」+ 类型/URL/Key 也不再被压。
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = providerDisplayTitle(provider),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
@@ -1806,56 +1805,60 @@ private fun ProviderCard(
                         )
                     }
                 }
-                // 右侧：操作按钮，固定宽度不会被挤
-                Row {
-                    // ★ 上移/下移按钮（点击式，不抢列表滚动手势）
-                    if (onMoveUp != null) {
-                        IconButton(onClick = onMoveUp, modifier = Modifier.size(30.dp)) {
-                            Text("▲")
+                // 右侧：只留一个「⋮」菜单按钮
+                Box {
+                    var menuOpen by remember { mutableStateOf(false) }
+                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = localizedText("更多操作", "More"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        if (onMoveUp != null) {
+                            DropdownMenuItem(
+                                text = { Text(localizedText("▲ 上移", "▲ Move up")) },
+                                onClick = { menuOpen = false; onMoveUp() }
+                            )
                         }
-                    }
-                    if (onMoveDown != null) {
-                        IconButton(onClick = onMoveDown, modifier = Modifier.size(30.dp)) {
-                            Text("▼")
+                        if (onMoveDown != null) {
+                            DropdownMenuItem(
+                                text = { Text(localizedText("▼ 下移", "▼ Move down")) },
+                                onClick = { menuOpen = false; onMoveDown() }
+                            )
                         }
-                    }
-                    IconButton(onClick = onToggleEnabled, modifier = Modifier.size(36.dp)) {
-                        Text(
-                            if (provider.isEnabled) "🔴" else "🟢",
-                            style = MaterialTheme.typography.titleSmall
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (provider.isEnabled) localizedText("🔴 停用", "🔴 Disable")
+                                    else localizedText("🟢 启用", "🟢 Enable")
+                                )
+                            },
+                            onClick = { menuOpen = false; onToggleEnabled() }
                         )
-                    }
-                    // ★ v3.18.54 「获取」：先拉候选清单（不落库），可单独测速后再勾选添加到本地
-                    IconButton(onClick = onFetch, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.Default.Search,
-                            contentDescription = localizedText("获取模型（可测速筛选）", "Fetch models (test then pick)"),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
+                            text = { Text(localizedText("获取模型（可测速筛选）", "Fetch models (test & pick)")) },
+                            onClick = { menuOpen = false; onFetch() }
                         )
-                    }
-                    IconButton(onClick = onSync, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.Default.Sync,
-                            contentDescription = localizedText("同步模型", "Sync models"),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.Sync, null, Modifier.size(18.dp)) },
+                            text = { Text(localizedText("同步模型（全量覆盖）", "Sync models (overwrite)")) },
+                            onClick = { menuOpen = false; onSync() }
                         )
-                    }
-                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = localizedText("编辑", "Edit"),
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp)
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.Edit, null, Modifier.size(18.dp)) },
+                            text = { Text(localizedText("编辑", "Edit")) },
+                            onClick = { menuOpen = false; onEdit() }
                         )
-                    }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = localizedText("删除", "Delete"),
-                            tint = Error,
-                            modifier = Modifier.size(20.dp)
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.Delete, null, Modifier.size(18.dp), tint = Error) },
+                            text = { Text(localizedText("删除", "Delete"), color = Error) },
+                            onClick = { menuOpen = false; onDelete() }
                         )
                     }
                 }
@@ -3606,24 +3609,48 @@ private fun ModelCard(
                 }
             } else {
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { viewModel.testModelSpeed(model) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = localizedText("测试", "Test"), modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                    }
-                    Text(localizedText("测试", "Test"), style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterVertically))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(onClick = { viewModel.showEditModelAlias(model) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Edit, contentDescription = localizedText("编辑别名", "Edit alias"), modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Text(localizedText("别名", "Alias"), style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.CenterVertically))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(onClick = { viewModel.deleteModel(model) }, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = localizedText("删除", "Delete"), modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-                    }
-                    Text(localizedText("删除", "Delete"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.align(Alignment.CenterVertically))
+                // ★ v3.18.55 模型卡片也用「⋮」菜单收起操作，避免一排按钮 + 文字
+                //   （测速/别名/删除/代理/开关）把模型名挤没。
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Spacer(modifier = Modifier.weight(1f))
-                    IconButton(onClick = { viewModel.toggleModelProxy(model) }, modifier = Modifier.size(32.dp)) {
-                        Text(if (model.useProxy) "🔄" else "🔗", style = MaterialTheme.typography.labelLarge)
+                    Box {
+                        var mOpen by remember { mutableStateOf(false) }
+                        IconButton(onClick = { mOpen = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = localizedText("更多操作", "More"),
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DropdownMenu(expanded = mOpen, onDismissRequest = { mOpen = false }) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp)) },
+                                text = { Text(localizedText("测速", "Test")) },
+                                onClick = { mOpen = false; viewModel.testModelSpeed(model) }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Edit, null, Modifier.size(18.dp)) },
+                                text = { Text(localizedText("编辑别名", "Edit alias")) },
+                                onClick = { mOpen = false; viewModel.showEditModelAlias(model) }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Delete, null, Modifier.size(18.dp), tint = Error) },
+                                text = { Text(localizedText("删除", "Delete"), color = Error) },
+                                onClick = { mOpen = false; viewModel.deleteModel(model) }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                leadingIcon = { Text(if (model.useProxy) "🔄" else "🔗", Modifier.size(18.dp)) },
+                                text = {
+                                    Text(
+                                        if (model.useProxy) localizedText("走代理（点此改直连）", "Proxy (tap → direct)")
+                                        else localizedText("直连（点此改走代理）", "Direct (tap → proxy)")
+                                    )
+                                },
+                                onClick = { mOpen = false; viewModel.toggleModelProxy(model) }
+                            )
+                        }
                     }
                     Switch(checked = model.isEnabled, onCheckedChange = { viewModel.toggleModelEnabled(model) }, modifier = Modifier.height(24.dp))
                 }

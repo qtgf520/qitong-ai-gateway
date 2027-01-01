@@ -41,7 +41,17 @@ data class RemoteSite(
     val displayName: String = "",
     val role: String = "",
     val lastLoginAt: Long = 0L,
-    val lastError: String = ""
+    val lastError: String = "",
+    /**
+     * ★ v3.18.55 MCP 自定义鉴权头（用户口中的「绑一个头 key」）。
+     * 线上 /mcp 的 resolveMcpAuth 支持三种凭证：6 位账号授权码 / sk- API Key / 匿名只读。
+     * 允许用户直接指定头名与头值，例如：
+     *   X-MCP-Token: 123456     （线上会优先取这个头里的 6 位码）
+     *   Authorization: Bearer sk-xxxx
+     * 留空则沿用自动流程（会话 token → 申请 6 位授权码 → 调 /mcp）。
+     */
+    val mcpHeaderName: String = "",
+    val mcpHeaderValue: String = ""
 ) {
     /** 归一化 baseUrl：去尾部斜杠，缺 scheme 时补 http */
     fun normalizedBase(): String {

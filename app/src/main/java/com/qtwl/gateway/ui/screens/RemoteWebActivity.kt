@@ -232,6 +232,22 @@ class RemoteWebActivity : ComponentActivity() {
         runCatching {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            // ★ v3.18.55 「c...」= cookie。线上 AuthManager.currentUser 同时认
+            //   Authorization 头 **和 cookie `qt_session`**。以前 APP 只往
+            //   localStorage 写 token，cookie 一直是空的 —— 页面里有些请求
+            //   （<img>/下载/iframes/非 fetch 的导航）不会带 Authorization 头，
+            //   只靠 cookie，于是出现「APP 里显示已登录，但打开管理里仍是未登录」。
+            //   这里把会话同时写进 cookie，两条路都通。
+            if (siteToken.isNotBlank() && baseUrl.isNotBlank()) {
+                val host = runCatching { java.net.URI(baseUrl).host.orEmpty() }.getOrDefault("")
+                CookieManager.getInstance().setCookie(baseUrl, "qt_session=$siteToken; path=/")
+                CookieManager.getInstance().setCookie(baseUrl, "qt_token=$siteToken; path=/")
+                if (host.isNotBlank()) {
+                    CookieManager.getInstance().setCookie("https://$host", "qt_session=$siteToken; path=/")
+                    CookieManager.getInstance().setCookie("https://$host", "qt_token=$siteToken; path=/")
+                }
+                CookieManager.getInstance().flush()
+            }
         }
 
         webViewClient = object : WebViewClient() {
