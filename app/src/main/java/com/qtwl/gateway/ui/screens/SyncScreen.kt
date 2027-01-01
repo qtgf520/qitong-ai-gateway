@@ -152,6 +152,12 @@ fun SyncScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        // ★ v3.18.53 显示硬件指纹，用户可直接对比两台设备是否不同（判断身份是否串货）
+                        Text(
+                            text = localizedText("设备指纹：", "Fingerprint: ") + identity.fingerprint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Text(
                             text = localizedText(
                                 "其它设备通过同一个远程目录与本机同步。删除操作必须其它设备同意，否则远程数据不会被删。",

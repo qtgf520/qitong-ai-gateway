@@ -115,7 +115,14 @@ data class DeviceIdentity(
     val model: String = "",
     val brand: String = "",
     val androidVersion: String = "",
-    val firstSeenAt: Long = 0L
+    val firstSeenAt: Long = 0L,
+    /**
+     * ★ v3.18.53 本机硬件指纹（机型|ANDROID_ID）。
+     * 用来识别「deviceId 被搬家/互传复制到了另一台手机」的情况：
+     * 一旦本机指纹与落盘身份不一致，自动重新生成本机 deviceId，
+     * 否则两台设备会抢写同一个 state/<deviceId>.json 且互相过滤 → 上传成功但永远拉不到。
+     */
+    val fingerprint: String = ""
 )
 
 /** 操作类型 */

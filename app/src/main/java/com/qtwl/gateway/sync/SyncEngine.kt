@@ -39,27 +39,67 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
 
     /** 取（或首次生成）本机身份 */
     fun getIdentity(): DeviceIdentity {
+        val curFp = currentFingerprint()
         val saved = prefs.getString("sync_device_identity", null)
         if (!saved.isNullOrBlank()) {
             runCatching {
-                return json.decodeFromString(DeviceIdentity.serializer(), saved)
+                val id = json.decodeFromString(DeviceIdentity.serializer(), saved)
+                // ★ v3.18.53 身份撞车自愈：deviceId 被「手机搬家/互传」整包复制到另一台手机时，
+                //   两台设备会共用一个 deviceId → 抢写同一份 state/<id>.json，
+                //   且 readOthersWithSnapshots 的 !startsWith(self.deviceId) 会把对方快照全部过滤掉
+                //   → 现象正是「上传提示成功、但永远拉不到别的设备」。
+                if (id.fingerprint.isBlank()) {
+                    // 老版本写入的身份没有指纹字段：补上（不换 id，避免打断既有设备）
+                    val patched = id.copy(fingerprint = curFp)
+                    prefs.edit()
+                        .putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), patched))
+                        .apply()
+                    return patched
+                }
+                if (id.fingerprint != curFp) {
+                    // 指纹不符 = 这台机器不是当初生成该 deviceId 的那台 → 重新发身份
+                    val fresh = newIdentity(curFp)
+                    prefs.edit()
+                        .putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), fresh))
+                        .apply()
+                    return fresh
+                }
+                return id
             }
         }
+        val identity = newIdentity(curFp)
+        prefs.edit().putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), identity)).apply()
+        return identity
+    }
+
+    /**
+     * ★ v3.18.53 本机硬件指纹：机型 | ANDROID_ID。
+     * ANDROID_ID 在同一设备上对同一签名包名是稳定的，换机必变 → 正好用来发现身份串货。
+     * 同时兼容「Android 版本升级/换字体」等不影响识别，机型与 androidId 任一变化才算换机。
+     */
+    private fun currentFingerprint(): String {
+        val model = runCatching { Build.MODEL }.getOrDefault("Android")
+        val androidId = runCatching {
+            android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        return "$model|$androidId"
+    }
+
+    private fun newIdentity(fp: String): DeviceIdentity {
         val id = "dev-" + UUID.randomUUID().toString().replace("-", "").take(12)
         val model = runCatching { Build.MODEL }.getOrDefault("Android")
         val brand = runCatching { Build.BRAND }.getOrDefault("")
         val ver = runCatching { Build.VERSION.RELEASE }.getOrDefault("")
         val name = listOf(brand, model).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Android 设备" }
-        val identity = DeviceIdentity(
+        return DeviceIdentity(
             deviceId = id,
             deviceName = name,
             model = model,
             brand = brand,
             androidVersion = ver,
-            firstSeenAt = System.currentTimeMillis()
+            firstSeenAt = System.currentTimeMillis(),
+            fingerprint = fp
         )
-        prefs.edit().putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), identity)).apply()
-        return identity
     }
 
     fun updateDeviceName(newName: String) {
@@ -361,10 +401,19 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
             if (err != null) return@withContext StepResult(false, "连接失败：$err")
 
             val self = getIdentity()
+            val rawCount = runCatching {
+                fs.listFiles(p(SyncConst.DIR_STATE)).count { it.endsWith(".json") }
+            }.getOrDefault(-1)
             val others = readOthersWithSnapshots(fs, self)
             if (others.isEmpty()) {
-                markChannelSynced(channel.id, "拉取完成 · 远端暂无其它设备")
-                return@withContext StepResult(true, "远端暂无其它设备数据（目录 /${SyncConst.ROOT}/state 为空）", 0)
+                val hint = when {
+                    rawCount < 0 -> "目录列表读取失败（连接或权限异常）"
+                    rawCount == 0 -> "目录 /${SyncConst.ROOT}/state 为空（别的设备还没上传过快照）"
+                    rawCount == 1 -> "state 目录只有 1 份快照且与本机 deviceId 相同——很可能两台设备共用了同一份身份（sync_device_identity 被搬家/互传复制）。请检查本机「设备标识」是否与他机不同；本版本会自动检测指纹串货并重新生成"
+                    else -> "state 目录有 ${rawCount} 份快照，但没有 1 份与本机 deviceId 不同（可能是身份串货或快照损坏）"
+                }
+                markChannelSynced(channel.id, "拉取完成 · $hint")
+                return@withContext StepResult(true, "远端暂无可导入的其它设备数据（$hint）", 0)
             }
 
             // 处理删除审批
@@ -406,17 +455,21 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
         }
     }
 
-    /** 读远端 state 目录下其它设备的快照（复用逻辑） */
+    /** 读远端 state 目录下其它设备的快照（复用逻辑）
+     * ★ v3.18.53 按「解码后的 deviceId」过滤，不再按文件名 startsWith 过滤：
+     *   旧实现里「文件名 == 本机 deviceId」才过滤；一旦身份被复制/换机串了 id，
+     *   或对方快照里填的 deviceId 与文件名不一致（历史脏数据），都会被误滤掉。
+     *   现在只认内容里的真实 deviceId，且对读出的脏快照给一句可读提示。 */
     private fun readOthersWithSnapshots(fs: RemoteFs, self: DeviceIdentity): List<Pair<DeviceIdentity, DeviceSnapshot>> {
         val stateFiles = runCatching {
-            fs.listFiles(p(SyncConst.DIR_STATE)).filter { it.endsWith(".json") && !it.startsWith(self.deviceId) }
+            fs.listFiles(p(SyncConst.DIR_STATE)).filter { it.endsWith(".json") }
         }.getOrDefault(emptyList())
         val others = mutableListOf<Pair<DeviceIdentity, DeviceSnapshot>>()
         for (f in stateFiles) {
             val bytes = fs.readFile(p(SyncConst.DIR_STATE, f)) ?: continue
             runCatching {
                 val snap = json.decodeFromString(DeviceSnapshot.serializer(), bytes.toString(Charsets.UTF_8))
-                if (snap.deviceId == self.deviceId) return@runCatching
+                if (snap.deviceId.isBlank() || snap.deviceId == self.deviceId) return@runCatching
                 others.add(
                     DeviceIdentity(
                         deviceId = snap.deviceId,
