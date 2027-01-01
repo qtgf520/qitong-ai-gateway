@@ -42,6 +42,14 @@ interface RemoteFs {
     /** 列目录下的文件名（不存在返回空表） */
     fun listFiles(relPath: String): List<String>
 
+    /**
+     * ★ v3.18.54 最近一次 listFiles 的失败原因（null = 成功 / 未执行）。
+     * 为什么需要：把「列举失败」与「目录真的为空」区分开。
+     * 旧实现两者都返回 emptyList()，上层据此报「暂无其它设备数据」，
+     * 而真实原因是 401/403/405 —— 用户完全看不出问题在哪。
+     */
+    fun lastListError(): String? = null
+
     fun close()
 }
 
@@ -61,13 +69,43 @@ class WebDavFs(private val ch: SyncChannel) : RemoteFs {
         var scheme = "http"
         // 用户可能自己写了 scheme 在 host 里
         var host = ch.host.trim()
-        if (host.startsWith("https://")) { scheme = "https"; host = host.removePrefix("https://") }
-        else if (host.startsWith("http://")) { scheme = "http"; host = host.removePrefix("http://") }
+        if (host.startsWith("https://", true)) { scheme = "https"; host = host.substring(8) }
+        else if (host.startsWith("http://", true)) { scheme = "http"; host = host.substring(7) }
         host = host.trimEnd('/')
-        val port = ch.effectivePort()
+
+        // ★ v3.18.54 修 3 个拼装缺陷（子代理审计确认，会让 WebDAV 永远连不上）：
+        //   1) https 站点 port 留空时，旧代码用 effectivePort() 返回 80 →
+        //      拼出 https://host:80，必超时。现在按 scheme 分别取 443 / 80。
+        //   2) host 里已经带了 :8443（用户直接填了端口）时，旧代码会再叠一个 :443
+        //      → http://host:8443:443，非法 URL。现在优先采用 host 里的端口。
+        //   3) basePath 没写前导 / 时，旧结果是 `http://hostqitong-sync`（整串变 host）。
+        //      现在自动补前导斜杠。
+        val (pureHost, hostPort) = splitHostPort(host)
+        val port = when {
+            ch.port > 0 -> ch.port
+            hostPort != null -> hostPort
+            scheme == "https" -> 443
+            else -> 80
+        }
         val portPart = if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443) || port <= 0) "" else ":$port"
-        val path = ch.basePath.trim().trimEnd('/')
-        return "$scheme://$host$portPart$path"
+        var path = ch.basePath.trim().trimEnd('/')
+        if (path.isNotEmpty() && !path.startsWith("/")) path = "/$path"
+        return "$scheme://$pureHost$portPart$path"
+    }
+
+    /** 把 "host:port" / "[::1]:8080" 拆成 (host, port?) */
+    private fun splitHostPort(raw: String): Pair<String, Int?> {
+        if (raw.startsWith("[")) {
+            val end = raw.indexOf(']')
+            if (end > 0) {
+                val p = if (end + 1 < raw.length && raw[end + 1] == ':')
+                    raw.substring(end + 2).toIntOrNull() else null
+                return raw.substring(0, end + 1) to p
+            }
+        }
+        val i = raw.lastIndexOf(':')
+        if (i > 0) raw.substring(i + 1).toIntOrNull()?.let { return raw.substring(0, i) to it }
+        return raw to null
     }
 
     private fun url(relPath: String): String {
@@ -149,18 +187,47 @@ class WebDavFs(private val ch: SyncChannel) : RemoteFs {
                 .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
                 .header("Depth", "1")
                 .build()
-        ) ?: return emptyList()
-        val text = r.second?.toString(Charsets.UTF_8) ?: return emptyList()
-        // 极简解析：抓 <d:href>...</d:href>（也兼容 <D:href> 与无前缀）
-        val out = mutableListOf<String>()
-        val regex = Regex("<[a-zA-Z]*:?href>([^<]+)</[a-zA-Z]*:?href>", RegexOption.IGNORE_CASE)
-        for (m in regex.findAll(text)) {
-            val href = m.groupValues[1].trimEnd('/')
-            val name = href.substringAfterLast('/')
-            if (name.isNotBlank()) out.add(name)
+        )
+        // ★ v3.18.54 关键修复（子代理审计 P0-1）：
+        //   旧实现在 PROPFIND 非 2xx / 网络失败时直接 return emptyList()，
+        //   上层把「列举失败」当成「目录为空」→ 拉取永远拿不到数据、
+        //   界面还显示「远端暂无其它设备数据」。现在把失败原因**记下来**。
+        if (r == null) { listStatus = 0; listError = "网络失败：${url(relPath)}"; return emptyList() }
+        listStatus = r.first
+        if (r.first !in 200..299) {
+            listError = "PROPFIND ${r.first}" + when (r.first) {
+                401 -> "（认证失败）"
+                403 -> "（无权限）"
+                404 -> "（目录不存在）"
+                405 -> "（服务端不支持 PROPFIND）"
+                else -> ""
+            }
+            return emptyList()
         }
-        return out.distinct()
+        val text = r.second?.toString(Charsets.UTF_8)
+        if (text.isNullOrBlank()) { listError = "响应体为空"; return emptyList() }
+        listError = null
+
+        // 兼容：带属性的 href（<D:href xmlns:D="DAV:">）、数字/其它前缀（<ns0:href>）
+        val regex = Regex("""<[A-Za-z0-9_.-]*:?href(?:\s[^>]*)?>([^<]+)</[A-Za-z0-9_.-]*:?href>""", RegexOption.IGNORE_CASE)
+        val out = LinkedHashSet<String>()
+        for (m in regex.findAll(text)) {
+            val raw = m.groupValues[1].trim()
+            if (raw.endsWith("/")) continue                 // 目录集合项直接跳过
+            val seg = raw.substringAfterLast('/')
+            if (seg.isBlank()) continue
+            out.add(seg)
+        }
+        return out.toList()
     }
+
+    /** ★ v3.18.54 最近一次 listFiles 的 HTTP 状态码（0=网络失败），供上层诊断 */
+    @Volatile var listStatus: Int = 0
+
+    /** ★ v3.18.54 最近一次 listFiles 的失败原因（null=成功） */
+    @Volatile var listError: String? = null
+
+    override fun lastListError(): String? = listError
 
     override fun close() { /* OkHttp 共享连接池，无需显式关闭 */ }
 }

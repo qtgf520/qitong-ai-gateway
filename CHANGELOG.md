@@ -3,6 +3,58 @@
 > 签名证书：qitong.jks (别名: qitong)
 > 最后更新：2027-01-01
 ---
+## 🔥 v3.18.54（正式发布）
+> 主题：**同步 5 个 P0 根因全修 + 远程管理登录态自动续期 + 本地模型可被外部 APP 使用 + 「获取→测速→勾选添加」**
+
+### 🧠 一、方法：派子代理并行审计
+按你的要求派了「移动应用开发专家」分身做只读排查（同步模块 + 远程管理），拿到逐条带行号的证据后动手。
+（远程管理那个分身因网络超时挂了，我自己接着查完。）
+
+### 📦 二、同步模块 —— 子代理审计出的 5 个 P0（这就是「上传成功仍拉不到」的真凶）
+
+| # | 缺陷 | 为什么致命 |
+|---|---|---|
+| P0-1 | **WebDAV `listFiles` 把「PROPFIND 失败」当「目录为空」**：`exec()` 丢弃非 2xx 状态码，`listFiles` 一律 `return emptyList()`；`test()` 还把 405 判成连通正常 | 只要服务端 PROPFIND 回 401/403/405，**PUT 照样 200 → 界面✅；PROPFIND 空 → 说「目录为空」**。用户永远看不出是权限/能力问题。这正是「上传成功拉不到」第二条独立根因 |
+| P0-2 | **导入计数是「设备数」不是「记录数」**，且 `importFromSnapshot` 返回 `Unit`、三段全 `runCatching` 静默吞错 | 只要快照能解码就 `imported++`，哪怕 0 条服务商 0 条模型。模型靠 `providerNameById[m.providerId] ?: continue` 关联 —— 快照没 providers 域就**整批模型静默全丢** |
+| P0-3 | **30 天过期过滤是静默 `continue`** | `updatedAt==0`（脏快照）或对方设备时间偏差 → 必被滤掉，然后 `ok=true` 显示「拉取成功」 |
+| P0-4 | **WebDAV `base()` 端口/scheme 拼错**：`effectivePort()` 不管 scheme 恒返回 80 | `https://host`（port 留空）→ 拼出 **`https://host:80`** 必连不上；host 自带 `:8443` 再叠 `:443` → 非法 URL；basePath 无前导 `/` → `http://hostqitong-sync`。而 UI placeholder 原文就是「https://dav.example.com」，按提示填就中招 |
+| P0-5 | **`others` 为空时返回 `ok=true`**；`devicesOnline` 全仓库无赋值点 | 恒显示「✅ 同步完成，在线设备 0 台」，用户以为成功了其实什么都没导 |
+
+**修复（全部落地）**
+- `RemoteFs`：`listFiles` 失败原因记入 `listError()`（401/403/404/405 各带中文说明）；href 正则放宽（带属性 `xmlns:`、`ns0:` 前缀）；跳过目录集合项
+- `WebDavFs.base()`：https→443、host 自带端口优先、basePath 自动补前导 `/`
+- `importFromSnapshot` 改为返回 **`ImportReport`**（providersIn/Up/Up、modelsIn/Up/Skipped、settings、errors），**更新服务商时保留本机 apiKey**（旧实现整行替换会把本机 key 冲掉），模型更新顺带对齐 contextWindow/useProxy
+- `pullOnly`：读 `lastListError()` 区分「列举失败 / 目录真空 / 身份串货」；被过期过滤**显式写进提示**；**只有真写出记录才 ok=true**（`importedRecords > 0`）
+- 身份自愈后**保留设备名与首次加入时间**，并把旧 id 记入「已退役」集合 —— 否则远端 `state/<旧id>.json` 会被当成「另一台设备」反复导入本机
+- 手动同步与后台自动同步**互斥**（`SyncScheduler.isSyncing` 检查）
+
+### 🌐 三、远程管理「打开管理拿不到登录态」—— 找到真因
+线上会话是 **7 天过期**（`Database.saveSession`），而 APP 把 token 一直存着、界面永远显示「已登录」。
+过期后「打开管理」把旧 token 注进 WebView → **页面能开、每个 API 都 401、前端 `location.href='/login'`** → 用户看到的就是登录页。
+
+**修复**
+- `RemoteClient` 新增 `isTokenValid()`（调 `/api/auth/me` 验）与 `refreshSession()`（用已存账密静默续期）
+- 「打开管理」前**先验 token**：有效直接进；过期则**自动用存的账号密码续期**再进；续期失败给明确提示
+- `RemoteWebActivity`：**被踢回 `/login` 时自动重新注入 token 并跳回首页**（最多重试 1 次，防死循环）
+
+### 💻 四、本地模型「别的 APP 用不了」—— 两个架构级根因
+1. **端口写死 8080**：`registerLocalModelProvider` 把本地服务商写成 `http://127.0.0.1:8080`，而 `LocalLlmEngine` 的 llama-server 实际在 **18080~18099 里动态选端口**（`pickFreePort`）——端口永远对不上。
+2. **本地地址被走了代理**：`AiModel.useProxy` 默认 `true`，用户在代理设置里配了代理后，**发往 127.0.0.1 的请求也被扔进代理**，而代理访问不到手机回环地址 → 必失败。
+
+**修复**
+- 本地服务商 baseUrl/port **改为取引擎真实端口**（`LocalLlmEngine.serverPort()`），每次加载都跟着修正
+- `UpstreamClient.createClient()` 加 **`ProxySelector`**：host 是 localhost/127.*/::1/0.0.0.0 → `NO_PROXY` 直连（SOCKS5 那条在 `Socks5SocketFactory` 里同样加回环直连）
+- 新增 `getClientForUrl(url, useProxy)` / `isLoopbackUrl(url)` 备用
+
+### 📥 五、「获取 → 单独测速 → 勾选添加到本地」
+- 服务商卡片新增 **「获取」（放大镜）** 按钮：拉上游 `/v1/models` 到**候选面板**（不落库）
+- 面板里每个候选模型：**可单独测速**（TTFT / tps / 总耗时，失败显示真实原因）、可搜索、已存在的自动灰掉
+- 勾选后「**添加所选**」——只新增选中的，不删除已有模型（旧「同步」是全量覆盖，等于只能全加）
+- 数据层：`candidateModels` / `candidateProviderId` / `candidateLoading` / `candidateMessage` + `fetchCandidateModels` / `testCandidateSpeed` / `addSelectedCandidates`
+
+双轨 v3.18.54 / v3.18.54-1（vC=243）
+
+---
 ## 🔥 v3.18.53（正式发布）
 > 主题：**多设备同步「上传成功但拉取不到」根因修复（设备身份串货自愈）+ 拉取诊断可读化**
 

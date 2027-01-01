@@ -82,6 +82,16 @@ class Socks5SocketFactory(
             val targetHost = endpoint.hostString
             val targetPort = endpoint.port
 
+            // ★ v3.18.54 回环地址直连：本地模型（127.0.0.1:18xxx）绝不能走 SOCKS5 代理，
+            //   代理访问不到手机回环地址，一代理就必失败。
+            val isLoopback = targetHost == "localhost" || targetHost == "::1" ||
+                targetHost == "0.0.0.0" || targetHost.startsWith("127.") || targetHost == "[::1]"
+            if (isLoopback) {
+                handshakeDone = true
+                super.connect(endpoint, timeout)
+                return
+            }
+
             // 先连到 SOCKS5 代理服务器（设标志位防止递归）
             connectingToProxy = true
             try {

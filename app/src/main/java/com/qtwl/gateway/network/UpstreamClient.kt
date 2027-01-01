@@ -91,6 +91,22 @@ object UpstreamClient {
                     val proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress(config.host, config.port))
                     builder.proxy(proxy)
 
+                    // ★ v3.18.54 回环直连兜底：
+                    //   proxy() 是「写死的代理」，所有请求都会被扔进代理——包括发往
+                    //   127.0.0.1 的本地模型请求。而代理**访问不到手机回环地址**，
+                    //   于是「本地模型在网关转发必失败 / 别的 APP 用它必失败」。
+                    //   ProxySelector 优先于 proxy()：NO_PROXY 时 OkHttp 直连。
+                    builder.proxySelector(object : java.net.ProxySelector() {
+                        override fun select(uri: java.net.URI?): MutableList<java.net.Proxy> {
+                            val host = uri?.host?.lowercase().orEmpty()
+                            val loopback = host == "localhost" || host == "::1" ||
+                                host == "0.0.0.0" || host.startsWith("127.") || host == "[::1]"
+                            return if (loopback) mutableListOf(java.net.Proxy.NO_PROXY)
+                            else mutableListOf(proxy)
+                        }
+                        override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: java.io.IOException?) {}
+                    })
+
                     // 如果设置了用户名密码，配置 Proxy-Authorization (407 认证)
                     if (config.username.isNotBlank()) {
                         builder.proxyAuthenticator { _, response ->
@@ -168,6 +184,35 @@ object UpstreamClient {
      */
     fun getClientForModel(useProxy: Boolean): OkHttpClient {
         return if (useProxy) client else directClient
+    }
+
+    /**
+     * ★ v3.18.54 按「目标 URL」选客户端：本机回环地址强制直连。
+     *
+     * 为什么必须这样：
+     *   AiModel.useProxy 默认 true（海外模型要走代理），用户把本地模型
+     *   （127.0.0.1:18xxx）注册进模型列表后，useProxy 也是 true →
+     *   请求会先被扔进 HTTP/SOCKS5 代理，而代理**根本访问不到手机回环地址**，
+     *   于是「本地模型在网关里转发必失败 / 别的 APP 用它必失败」。
+     *
+     * 约定：只要上游 host 是 localhost / 127.* / ::1 / 0.0.0.0，就忽略 useProxy 直连。
+     */
+    fun getClientForUrl(url: String, useProxy: Boolean): OkHttpClient {
+        if (isLoopbackUrl(url)) return directClient
+        return if (useProxy) client else directClient
+    }
+
+    /** 判断 URL 是否指向本机回环（本地模型 / 本机服务不走代理） */
+    fun isLoopbackUrl(url: String): Boolean {
+        val host = try {
+            java.net.URI(url).host?.lowercase().orEmpty()
+        } catch (_: Throwable) { "" }
+        if (host.isBlank()) {
+            // URI 解析失败时退回字符串判断，避免漏掉
+            return url.contains("://127.") || url.contains("://localhost") || url.contains("://[::1]")
+        }
+        return host == "localhost" || host == "::1" || host == "0.0.0.0" ||
+            host.startsWith("127.") || host == "[::1]"
     }
 
     /**

@@ -78,6 +78,8 @@ class RemoteWebActivity : ComponentActivity() {
     /** 已注入过一次就不再注入，同时防止无限 reload */
     private var injectedOnce = false
     private var reloadCount = 0
+    /** ★ v3.18.54 被踢回 /login 后自动恢复的次数上限（防死循环） */
+    private var loginRecoverCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -242,6 +244,19 @@ class RemoteWebActivity : ComponentActivity() {
                 super.onPageFinished(v, url)
                 if (v == null || url == null) return
                 if (baseUrl.isBlank() || !url.startsWith(baseUrl)) return
+
+                // ★ v3.18.54 被踢回登录页 → 自动恢复。
+                //   线上 session 7 天过期，前端 JS 拿到 401 会 `location.href='/login'`。
+                //   以前这里不做处理 → 用户只能看到登录页（「获取不到登录态」）。
+                //   现在：只要 APP 手里还有 token，就重新注入再跳回首页，最多重试 1 次。
+                if (url.contains("/login") && siteToken.isNotBlank() && loginRecoverCount < 1) {
+                    loginRecoverCount++
+                    v.evaluateJavascript(bootJs()) {
+                        v.postDelayed({ runCatching { v.loadUrl("$baseUrl/") } }, 60)
+                    }
+                    return
+                }
+
                 if (injectedOnce || reloadCount >= 1) return
 
                 v.evaluateJavascript(

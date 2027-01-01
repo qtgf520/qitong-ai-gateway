@@ -1564,6 +1564,7 @@ fun ProvidersScreen(viewModel: GatewayViewModel) {
                         onEdit = { viewModel.showEditProvider(provider) },
                         onDelete = { viewModel.deleteProvider(provider) },
                         onSync = { viewModel.syncModels(provider) },
+                        onFetch = { viewModel.fetchCandidateModels(provider) },
                         onMoveUp = if (index > 0) {{ viewModel.moveProvider(provider, -1) }} else null,
                         onMoveDown = if (index < providers.sortedBy { it.orderIndex }.size - 1) {{ viewModel.moveProvider(provider, 1) }} else null
                     )
@@ -1590,6 +1591,152 @@ fun ProvidersScreen(viewModel: GatewayViewModel) {
             }
         )
     }
+
+    // ★ v3.18.54 候选模型面板（获取 → 单独测速 → 勾选添加到本地）
+    val candProviderId by viewModel.candidateProviderId.collectAsState()
+    val candProvider = candProviderId?.let { pid -> providers.firstOrNull { it.id == pid } }
+    if (candProvider != null) {
+        CandidateModelsDialog(
+            viewModel = viewModel,
+            provider = candProvider,
+            onDismiss = { viewModel.closeCandidatePanel() }
+        )
+    }
+}
+
+/**
+ * ★ v3.18.54 候选模型面板
+ *
+ * 解决问题：旧「同步」是全量覆盖（把该服务商本地模型全删了重插），
+ * 用户想「先看看上游有什么 → 挑几个快的 → 只加这几个」根本做不到。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CandidateModelsDialog(
+    viewModel: GatewayViewModel,
+    provider: Provider,
+    onDismiss: () -> Unit
+) {
+    val candidates by viewModel.candidateModels.collectAsState()
+    val loading by viewModel.candidateLoading.collectAsState()
+    val message by viewModel.candidateMessage.collectAsState()
+    val selected = remember { mutableStateMapOf<String, Boolean>() }
+    var query by remember { mutableStateOf("") }
+
+    val filtered = remember(candidates, query) {
+        val q = query.trim().lowercase()
+        if (q.isBlank()) candidates
+        else candidates.filter { it.modelId.lowercase().contains(q) || it.displayName.lowercase().contains(q) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    localizedText("📥 获取模型", "📥 Fetch models"),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    provider.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 480.dp)) {
+                if (message.isNotBlank()) {
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (MessageMark.isFail(message) || MessageMark.isWarn(message))
+                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text(localizedText("搜索模型", "Search models")) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) }
+                )
+                Spacer(Modifier.height(6.dp))
+                if (loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(localizedText("正在获取…", "Loading…"), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                    items(filtered, key = { it.modelId }) { c ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = selected[c.modelId] == true || c.added,
+                                enabled = !c.added,
+                                onCheckedChange = { on ->
+                                    if (on) selected[c.modelId] = true else selected.remove(c.modelId)
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    c.modelId,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                                if (c.speedText.isNotBlank()) {
+                                    Text(
+                                        c.speedText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (c.speedOk) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.error,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                } else if (c.added) {
+                                    Text(
+                                        localizedText("已添加", "Added"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (c.testing) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                TextButton(onClick = { viewModel.testCandidateSpeed(provider, c.modelId) }) {
+                                    Text(localizedText("测速", "Test"))
+                                }
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = selected.values.any { it },
+                onClick = {
+                    viewModel.addSelectedCandidates(provider, selected.filterValues { it }.keys.toList())
+                    selected.clear()
+                }
+            ) {
+                Text(localizedText("添加所选", "Add selected"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(localizedText("关闭", "Close")) }
+        }
+    )
 }
 
 /**
@@ -1614,6 +1761,7 @@ private fun ProviderCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onSync: () -> Unit,
+    onFetch: () -> Unit = onSync,
     onMoveUp: (() -> Unit)? = null,
     onMoveDown: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -1675,6 +1823,15 @@ private fun ProviderCard(
                         Text(
                             if (provider.isEnabled) "🔴" else "🟢",
                             style = MaterialTheme.typography.titleSmall
+                        )
+                    }
+                    // ★ v3.18.54 「获取」：先拉候选清单（不落库），可单独测速后再勾选添加到本地
+                    IconButton(onClick = onFetch, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = localizedText("获取模型（可测速筛选）", "Fetch models (test then pick)"),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     IconButton(onClick = onSync, modifier = Modifier.size(36.dp)) {

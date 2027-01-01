@@ -110,6 +110,13 @@ object LocalLlmEngine {
     /** 本机推理服务的 OpenAI 兼容地址，供 Agent 引擎直接使用 */
     fun serverBaseUrl(): String = "http://127.0.0.1:" + activePort
 
+    /**
+     * ★ v3.18.54 本机推理服务当前实际端口。
+     * pickFreePort() 会在 18080..18099 里挑一个，所以端口是**动态**的，
+     * 不能硬编码。外部（网关转发、本机服务商 baseUrl）必须取这里。
+     */
+    fun serverPort(): Int = activePort
+
     /** 本次生成给输出预留的 token 数，供 trimHistory 对齐 */
     fun reserveForOutputTokens(maxTokens: Int): Int =
         (maxTokens / 4).coerceIn(256, 1024)

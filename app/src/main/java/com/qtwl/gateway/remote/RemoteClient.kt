@@ -234,6 +234,46 @@ class RemoteClient(private val context: Context = GatewayApplication.getInstance
         }
     }
 
+    /**
+     * ★ v3.18.54 校验会话 token 是否还有效。
+     *
+     * 为什么需要：线上会话是 **7 天过期**（Database.saveSession），
+     * 而 APP 会把 token 一直存在 prefs 里、界面永远显示「已登录」。
+     * 过期后「打开管理」把旧 token 注进 localStorage → 页面能加载，
+     * 但每个 API 都 401 → 前端跳 /login → 用户看到的就是「获取不到登录态」。
+     *
+     * @return true=有效；false=已失效（需要重新登录）
+     */
+    suspend fun isTokenValid(site: RemoteSite): Boolean = withContext(Dispatchers.IO) {
+        if (site.token.isBlank()) return@withContext false
+        val r = call(site, "/api/auth/me")
+        if (r.code == -1) return@withContext false
+        // 200 且 ok 才算有效；401/403 视为失效
+        r.isOk() && r.code in 200..299
+    }
+
+    /**
+     * ★ v3.18.54 用已保存的账号密码静默续期 token（失败返回 null）。
+     * 用于「打开管理」前发现 token 过期时自动续期，用户无感。
+     */
+    suspend fun refreshSession(site: RemoteSite, totpCode: String = ""): RemoteSite? = withContext(Dispatchers.IO) {
+        if (site.username.isBlank() || site.password.isBlank()) return@withContext null
+        val out = login(site, totpCode)
+        if (out.ok && out.site != null) {
+            val updated = out.site!!.let { s ->
+                s.copy(
+                    id = site.id,
+                    name = site.name.ifBlank { s.name },
+                    baseUrl = site.baseUrl,
+                    displayName = s.displayName.ifBlank { site.displayName },
+                    role = s.role.ifBlank { site.role }
+                )
+            }
+            upsertSite(updated)
+            updated
+        } else null
+    }
+
     // ==================== 远程数据读取 ====================
 
     private fun flattenList(el: JsonElement?): List<Map<String, String>> {

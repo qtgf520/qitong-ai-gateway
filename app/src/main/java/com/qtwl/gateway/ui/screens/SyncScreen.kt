@@ -90,6 +90,16 @@ fun SyncScreen(
                             scope.launch {
                                 busy = true
                                 statusText = localizedText("同步中…", "Syncing…")
+                                // ★ v3.18.54 与后台自动同步互斥：两边同时写同一份 state/<id>.json
+                                //   会写出半截 JSON，读侧解码失败又被吞掉 → “同步了但没变”。
+                                if (SyncScheduler.isSyncing) {
+                                    statusText = localizedText(
+                                        "⏳ 后台自动同步进行中，请稍后再试",
+                                        "⏳ Auto sync running, try again shortly"
+                                    )
+                                    busy = false
+                                    return@launch
+                                }
                                 // ★ v3.18.41 兜底：真报错也要显示出来，不许闪退
                                 try {
                                     var okCount = 0
@@ -382,6 +392,14 @@ fun SyncScreen(
                                     onClick = {
                                         scope.launch {
                                             busy = true
+                                            if (SyncScheduler.isSyncing) {
+                                                statusText = localizedText(
+                                                    "⏳ 后台自动同步进行中，请稍后再试",
+                                                    "⏳ Auto sync running, try again shortly"
+                                                )
+                                                busy = false
+                                                return@launch
+                                            }
                                             statusText = localizedText("⏳ 正在上传…", "⏳ Uploading…")
                                             try {
                                                 val n = channels.filter { it.enabled }
@@ -412,6 +430,14 @@ fun SyncScreen(
                                     onClick = {
                                         scope.launch {
                                             busy = true
+                                            if (SyncScheduler.isSyncing) {
+                                                statusText = localizedText(
+                                                    "⏳ 后台自动同步进行中，请稍后再试",
+                                                    "⏳ Auto sync running, try again shortly"
+                                                )
+                                                busy = false
+                                                return@launch
+                                            }
                                             statusText = localizedText("⏳ 正在拉取…", "⏳ Pulling…")
                                             try {
                                                 val n = channels.filter { it.enabled }

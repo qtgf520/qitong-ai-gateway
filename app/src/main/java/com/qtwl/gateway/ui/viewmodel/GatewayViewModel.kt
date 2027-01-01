@@ -694,6 +694,183 @@ class GatewayViewModel(
     private val _syncResult = MutableStateFlow<String?>(null)
     val syncResult: StateFlow<String?> = _syncResult.asStateFlow()
 
+    // ==================== ★ v3.18.54 候选模型（获取→测速→勾选添加） ====================
+
+    /**
+     * 一个「尚未添加」的上游候选模型。
+     * @param modelId     上游返回的模型 id
+     * @param added       本地是否已存在该模型（已存在则勾选框灰掉，不再重复添加）
+     * @param testing     此刻是否正在单独测速
+     * @param speedText   测速结果摘要（成功：TTFT · TPS · 总耗时；失败：原因）
+     * @param speedOk     测速是否成功
+     */
+    data class CandidateModel(
+        val modelId: String,
+        val displayName: String = "",
+        val added: Boolean = false,
+        val testing: Boolean = false,
+        val speedText: String = "",
+        val speedOk: Boolean = false
+    )
+
+    private val _candidateModels = MutableStateFlow<List<CandidateModel>>(emptyList())
+    val candidateModels: StateFlow<List<CandidateModel>> = _candidateModels.asStateFlow()
+
+    private val _candidateProviderId = MutableStateFlow<Long?>(null)
+    val candidateProviderId: StateFlow<Long?> = _candidateProviderId.asStateFlow()
+
+    private val _candidateLoading = MutableStateFlow(false)
+    val candidateLoading: StateFlow<Boolean> = _candidateLoading.asStateFlow()
+
+    private val _candidateMessage = MutableStateFlow("")
+    val candidateMessage: StateFlow<String> = _candidateMessage.asStateFlow()
+
+    /** 关闭候选面板 */
+    fun closeCandidatePanel() {
+        _candidateProviderId.value = null
+        _candidateModels.value = emptyList()
+        _candidateMessage.value = ""
+    }
+
+    /**
+     * ★ v3.18.54 「获取」候选模型（不落库，只拉清单）。
+     *
+     * 与旧 syncModels 的区别：
+     *   · syncModels 是「全量覆盖」——拿到什么就把本地该服务商的模型全删了重插；
+     *   · 本方法只**拉出来给人看**，由用户挑：可以单独测速，再勾选要哪些才添加。
+     *   这样用户不必「先全加进来再一个个删」。
+     */
+    fun fetchCandidateModels(provider: Provider) {
+        viewModelScope.launch {
+            _candidateProviderId.value = provider.id
+            _candidateLoading.value = true
+            _candidateMessage.value = ""
+            _candidateModels.value = emptyList()
+            try {
+                withContext(Dispatchers.IO) {
+                    val response = try {
+                        UpstreamClient.fetchModels(
+                            baseUrl = provider.resolvedBaseUrl,
+                            apiKey = provider.apiKey,
+                            apiPath = "/v1/models"
+                        )
+                    } catch (e: Exception) {
+                        _candidateMessage.value = MessageMark.FAIL + "获取失败：${e.message}"
+                        return@withContext
+                    }
+                    if (!response.isSuccessful) {
+                        val body = runCatching { response.body?.string() }.getOrNull() ?: ""
+                        _candidateMessage.value = MessageMark.FAIL + "获取失败 HTTP ${response.code}：${body.take(160)}"
+                        return@withContext
+                    }
+                    val raw = runCatching { response.body?.string() }.getOrNull() ?: "{}"
+                    val dataArray = runCatching {
+                        json.parseToJsonElement(raw).jsonObject["data"]?.jsonArray
+                    }.getOrNull()
+                    if (dataArray == null) {
+                        _candidateMessage.value = MessageMark.WARN + "接口返回里没有 data 列表（响应格式可能不是 OpenAI 兼容）"
+                        return@withContext
+                    }
+                    val localModels = database.aiModelDao().getModelsByProvider(provider.id)
+                    val localIds = localModels.map { it.modelId }.toSet()
+                    val list = dataArray.mapNotNull { el ->
+                        val obj = el.jsonObject
+                        val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                        CandidateModel(
+                            modelId = id,
+                            displayName = obj["display_name"]?.jsonPrimitive?.content ?: id,
+                            added = id in localIds
+                        )
+                    }
+                    _candidateModels.value = list
+                    _candidateMessage.value = if (list.isEmpty()) {
+                        MessageMark.WARN + "上游返回 0 个模型"
+                    } else {
+                        MessageMark.OK + "获取到 ${list.size} 个模型（本地已有 ${localIds.size} 个）"
+                    }
+                }
+            } catch (e: Exception) {
+                _candidateMessage.value = MessageMark.FAIL + "获取异常：${e.message}"
+            } finally {
+                _candidateLoading.value = false
+            }
+        }
+    }
+
+    /** ★ v3.18.54 对某个候选模型单独测速（不改库、不添加） */
+    fun testCandidateSpeed(provider: Provider, modelId: String) {
+        viewModelScope.launch {
+            setCandidateTesting(modelId, true)
+            try {
+                val metrics = withContext(Dispatchers.IO) {
+                    speedTester.measure(
+                        modelId = modelId,
+                        baseUrl = provider.resolvedBaseUrl,
+                        apiKey = provider.apiKey,
+                        chatPath = provider.chatPath,
+                        useProxy = true
+                    )
+                }
+                val text = if (metrics.isSuccess) {
+                    "TTFT ${metrics.ttftMs}ms · ${"%.1f".format(metrics.tps)} t/s · 总 ${metrics.totalMs}ms"
+                } else {
+                    metrics.errorMessage.ifBlank { "测速失败" }
+                }
+                updateCandidate(modelId) {
+                    it.copy(testing = false, speedOk = metrics.isSuccess, speedText = text)
+                }
+            } catch (e: Exception) {
+                updateCandidate(modelId) {
+                    it.copy(testing = false, speedOk = false, speedText = e.message ?: "测速异常")
+                }
+            }
+        }
+    }
+
+    private fun setCandidateTesting(modelId: String, testing: Boolean) {
+        updateCandidate(modelId) { it.copy(testing = testing, speedText = if (testing) "测速中…" else it.speedText) }
+    }
+
+    private fun updateCandidate(modelId: String, f: (CandidateModel) -> CandidateModel) {
+        _candidateModels.value = _candidateModels.value.map {
+            if (it.modelId == modelId) f(it) else it
+        }
+    }
+
+    /** ★ v3.18.54 勾选添加（只新增，不删除已有的；已存在的跳过） */
+    fun addSelectedCandidates(provider: Provider, ids: List<String>) {
+        viewModelScope.launch {
+            if (ids.isEmpty()) return@launch
+            try {
+                withContext(Dispatchers.IO) {
+                    val existing = database.aiModelDao().getModelsByProvider(provider.id).map { it.modelId }.toSet()
+                    val toAdd = ids.filter { it !in existing }
+                    if (toAdd.isEmpty()) {
+                        _candidateMessage.value = MessageMark.WARN + "选中的模型都已存在，无需重复添加"
+                        return@withContext
+                    }
+                    val list = toAdd.map { id ->
+                        AiModel(
+                            providerId = provider.id,
+                            modelId = id,
+                            displayName = _candidateModels.value.firstOrNull { it.modelId == id }?.displayName ?: id,
+                            syncStatus = "Synced",
+                            isEnabled = true
+                        )
+                    }
+                    database.aiModelDao().insertAll(list)
+                    _candidateMessage.value = MessageMark.OK + "已添加 ${list.size} 个模型"
+                    // 同步刷新候选列表的 added 标记
+                    _candidateModels.value = _candidateModels.value.map {
+                        if (it.modelId in toAdd) it.copy(added = true) else it
+                    }
+                }
+            } catch (e: Exception) {
+                _candidateMessage.value = MessageMark.FAIL + "添加失败：${e.message}"
+            }
+        }
+    }
+
     // ==================== 聊天功能 ====================
 
     /** 当前选中的对话 */
@@ -1754,23 +1931,42 @@ companion object {
                 val dao = database.providerDao()
                 val existing = dao.getAllProvidersOnce()
 
+                // ★ v3.18.54 端口必须取「引擎当前真实端口」。
+                //   旧代码把 baseUrl/port 写死成 127.0.0.1:8080，但 LocalLlmEngine 的
+                //   llama-server 实际监听 18080..18099 里动态选出的端口（pickFreePort）——
+                //   端口对不上 → 网关转发不到、外部 APP 也接不上（「本地模型在别的 APP 无法用」根因）。
+                val livePort = com.qtwl.gateway.utils.LocalLlmEngine.serverPort()
+                val liveBase = "http://127.0.0.1:$livePort"
+
                 // 1. 复用或创建「本地模型」服务商
-                val provider = existing.firstOrNull { it.name == LOCAL_PROVIDER_NAME }
-                    ?: run {
-                        val order = (existing.maxOfOrNull { it.orderIndex } ?: 0) + 1
-                        val newId = dao.insert(
-                            Provider(
-                                name = LOCAL_PROVIDER_NAME,
-                                type = "OpenAI Compatible",
-                                baseUrl = "http://127.0.0.1:8080",
-                                port = "8080",
-                                apiKey = "local",
-                                orderIndex = order,
-                                chatPath = "/v1/chat/completions"
-                            )
+                val found = existing.firstOrNull { it.name == LOCAL_PROVIDER_NAME }
+                val provider = found?.let { p ->
+                    // 已存在的本地服务商：端口漂了就跟着修正（每次加载都可能换端口）
+                    if (p.baseUrl != liveBase || p.port != livePort.toString()) {
+                        val fixed = p.copy(baseUrl = liveBase, port = livePort.toString())
+                        dao.update(fixed)
+                        fixed
+                    } else p
+                } ?: run {
+                    val order = (existing.maxOfOrNull { it.orderIndex } ?: 0) + 1
+                    val newId = dao.insert(
+                        Provider(
+                            name = LOCAL_PROVIDER_NAME,
+                            type = "OpenAI Compatible",
+                            baseUrl = liveBase,
+                            port = livePort.toString(),
+                            apiKey = "local",
+                            orderIndex = order,
+                            chatPath = "/v1/chat/completions"
                         )
-                        dao.getProviderById(newId)
-                    }
+                    )
+                    dao.getProviderById(newId)
+                }
+
+                // 1.5 本地服务商不参与计费/分组路由：确保启用，否则网关不暴露
+                if (provider != null && !provider.isEnabled) {
+                    dao.update(provider.copy(isEnabled = true))
+                }
 
                 if (provider == null) {
                     _snackbarMessage.value = "创建本地服务商失败"

@@ -296,7 +296,32 @@ fun RemoteSitesScreen(
                             } else {
                                 // ★ v3.18.42：打开 = 直接进入该站的网页管理（免登录）
                                 Button(
-                                    onClick = { webSite = site },
+                                    onClick = {
+                                        // ★ v3.18.54 打开前先验 token：线上会话 7 天过期，
+                                        //   过期后注进 WebView 就是「页面能开、全 401、被跳登录」，
+                                        //   用户看到的就是「获取不到登录态」。过期则用存的账密静默续期。
+                                        scope.launch {
+                                            statusText = localizedText("⏳ 检查登录态…", "⏳ Checking session…")
+                                            val valid = runCatching { client.isTokenValid(site) }.getOrDefault(false)
+                                            if (valid) {
+                                                webSite = site
+                                                statusText = ""
+                                            } else {
+                                                val renewed = runCatching { client.refreshSession(site) }.getOrNull()
+                                                if (renewed != null) {
+                                                    reload()
+                                                    webSite = renewed
+                                                    statusText = localizedText("✅ 登录态已自动续期", "✅ Session renewed")
+                                                } else {
+                                                    webSite = site
+                                                    statusText = localizedText(
+                                                        "⚠️ 登录态可能已过期，已尝试自动续期。若管理页跳登录，请点「一键登录」重登",
+                                                        "⚠️ Session may be expired. If it jumps to login, tap Quick sign in"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
                                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                 ) {
                                     Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))

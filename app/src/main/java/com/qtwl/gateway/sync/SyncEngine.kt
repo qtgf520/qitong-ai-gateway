@@ -58,7 +58,19 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
                 }
                 if (id.fingerprint != curFp) {
                     // 指纹不符 = 这台机器不是当初生成该 deviceId 的那台 → 重新发身份
-                    val fresh = newIdentity(curFp)
+                    // ★ v3.18.54：保留用户改过的设备名与首次加入时间；
+                    //   并把旧 id 记入「已退役」集合——否则远端 state/<旧id>.json
+                    //   内容里的 deviceId 是旧 id ≠ 新 self，会被当成「另一台设备」
+                    //   反复导入本机（子代理 P1-2）。
+                    val freshBase = newIdentity(curFp)
+                    val fresh = freshBase.copy(
+                        deviceName = id.deviceName.ifBlank { freshBase.deviceName },
+                        firstSeenAt = if (id.firstSeenAt > 0) id.firstSeenAt else freshBase.firstSeenAt
+                    )
+                    if (id.deviceId.isNotBlank()) {
+                        val retired = prefs.getStringSet("sync_retired_device_ids", emptySet()).orEmpty() + id.deviceId
+                        prefs.edit().putStringSet("sync_retired_device_ids", retired).apply()
+                    }
                     prefs.edit()
                         .putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), fresh))
                         .apply()
@@ -71,6 +83,10 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
         prefs.edit().putString("sync_device_identity", json.encodeToString(DeviceIdentity.serializer(), identity)).apply()
         return identity
     }
+
+    /** ★ v3.18.54 本机已退役的旧 deviceId（身份自愈时换掉的），读快照时要跳过 */
+    private fun retiredIds(): Set<String> =
+        prefs.getStringSet("sync_retired_device_ids", emptySet()).orEmpty()
 
     /**
      * ★ v3.18.53 本机硬件指纹：机型 | ANDROID_ID。
@@ -217,37 +233,70 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
         )
     }
 
+    /**
+     * ★ v3.18.54 导入统计（子代理审计 P0-2：旧实现返回 Unit，
+     *   上层只能「快照解码成功就算导入 1 台」，即使 0 条服务商 0 条模型）。
+     */
+    data class ImportReport(
+        var providersIn: Int = 0,
+        var providersUp: Int = 0,
+        var modelsIn: Int = 0,
+        var modelsUp: Int = 0,
+        var modelsSkipped: Int = 0,
+        var settings: Int = 0,
+        val errors: MutableList<String> = mutableListOf()
+    ) {
+        val total: Int get() = providersIn + providersUp + modelsIn + modelsUp + settings
+    }
+
     /** 从指定通道拉取到的其它设备快照导入本机（服务商/模型/设置） */
-    suspend fun importFromSnapshot(snap: DeviceSnapshot, applyProviders: Boolean, applyModels: Boolean, applySettings: Boolean) {
+    suspend fun importFromSnapshot(
+        snap: DeviceSnapshot,
+        applyProviders: Boolean,
+        applyModels: Boolean,
+        applySettings: Boolean
+    ): ImportReport {
+        val rep = ImportReport()
         withContext(Dispatchers.IO) {
             val db = GatewayApplication.getInstance().database
             if (applyProviders) {
                 snap.domains["providers"]?.get("__all__")?.let { raw ->
-                    runCatching {
+                    try {
                         val list = json.decodeFromString(
                             kotlinx.serialization.builtins.ListSerializer(
                                 com.qtwl.gateway.data.model.Provider.serializer()
                             ), raw
                         )
                         // 按「名称 + baseUrl」判重，避免重复叠加；存在则更新（保留本机 id）
-                        val existing = db.providerDao().getAllProvidersList()
+                        // ★ 列表随插入同步追加（否则同快照内重复项判重失效）
+                        val existing = db.providerDao().getAllProvidersList().toMutableList()
                         for (p in list) {
                             val hit = existing.firstOrNull { it.name == p.name && it.baseUrl == p.baseUrl }
                             if (hit == null) {
                                 db.providerDao().insert(p.copy(id = 0))
+                                existing.add(p)
+                                rep.providersIn++
                             } else {
+                                // ★ 保留本机已配好的 apiKey（旧的整行替换会把本机 key 冲掉）
                                 db.providerDao().update(
-                                    p.copy(id = hit.id, orderIndex = hit.orderIndex)
+                                    p.copy(
+                                        id = hit.id,
+                                        orderIndex = hit.orderIndex,
+                                        apiKey = p.apiKey?.takeIf { it.isNotBlank() } ?: hit.apiKey
+                                    )
                                 )
                                 KeyPoolManager.reset(hit.id)
+                                rep.providersUp++
                             }
                         }
+                    } catch (e: Throwable) {
+                        rep.errors.add("服务商导入失败：${e.message ?: e.javaClass.simpleName}")
                     }
                 }
             }
             if (applyModels) {
                 snap.domains["models"]?.get("__all__")?.let { raw ->
-                    runCatching {
+                    try {
                         val list = json.decodeFromString(
                             kotlinx.serialization.builtins.ListSerializer(
                                 com.qtwl.gateway.data.model.AiModel.serializer()
@@ -264,19 +313,34 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
                             }.getOrDefault(emptyMap())
                         } ?: emptyMap()
                         val localProviders = db.providerDao().getAllProvidersList()
+                        var skipNoProviderName = 0
                         for (m in list) {
-                            val pName = providerNameById[m.providerId] ?: continue
-                            val localP = localProviders.firstOrNull { it.name == pName } ?: continue
+                            val pName = providerNameById[m.providerId] ?: run { skipNoProviderName++; continue }
+                            val localP = localProviders.firstOrNull { it.name == pName } ?: run { skipNoProviderName++; continue }
                             val hit = db.aiModelDao().getModelByProviderAndId(localP.id, m.modelId)
                             if (hit == null) {
                                 db.aiModelDao().insert(m.copy(id = 0, providerId = localP.id))
-                            } else if (hit.isEnabled != m.isEnabled || hit.customAlias != m.customAlias) {
+                                rep.modelsIn++
+                            } else {
                                 db.aiModelDao().update(
-                                    hit.copy(isEnabled = m.isEnabled, customAlias = m.customAlias,
-                                        displayName = m.displayName)
+                                    hit.copy(
+                                        isEnabled = m.isEnabled,
+                                        customAlias = m.customAlias,
+                                        displayName = m.displayName,
+                                        // ★ 顺带对齐这两项（旧实现不同步，多端配置会不一致）
+                                        contextWindow = m.contextWindow,
+                                        useProxy = m.useProxy
+                                    )
                                 )
+                                rep.modelsUp++
                             }
                         }
+                        rep.modelsSkipped += skipNoProviderName
+                        if (skipNoProviderName > 0) {
+                            rep.errors.add("$skipNoProviderName 个模型找不到对应的本地服务商，已跳过")
+                        }
+                    } catch (e: Throwable) {
+                        rep.errors.add("模型导入失败：${e.message ?: e.javaClass.simpleName}")
                     }
                 }
             }
@@ -293,10 +357,12 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
                             ) -> prefs.edit().putInt(k, v.toInt()).apply()
                             else -> prefs.edit().putString(k, v).apply()
                         }
+                        rep.settings++
                     }
                 }
             }
         }
+        return rep
     }
 
     // ==================== 设备台账 device.txt ====================
@@ -401,39 +467,57 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
             if (err != null) return@withContext StepResult(false, "连接失败：$err")
 
             val self = getIdentity()
-            val rawCount = runCatching {
-                fs.listFiles(p(SyncConst.DIR_STATE)).count { it.endsWith(".json") }
-            }.getOrDefault(-1)
+            val rawFiles = fs.listFiles(p(SyncConst.DIR_STATE))
+            val listErr = fs.lastListError()
+            val rawCount = rawFiles.count { it.endsWith(".json") }
             val others = readOthersWithSnapshots(fs, self)
             if (others.isEmpty()) {
+                // ★ v3.18.54：把「列举失败」与「目录真的空」区分开（子代理 P0-1）
+                //   旧实现 PROPFIND 401/403/405 时也返回空表 → 界面说「暂无数据」，
+                //   用户完全看不出是权限/能力问题。
                 val hint = when {
-                    rawCount < 0 -> "目录列表读取失败（连接或权限异常）"
+                    listErr != null -> "目录列表读取失败：$listErr"
                     rawCount == 0 -> "目录 /${SyncConst.ROOT}/state 为空（别的设备还没上传过快照）"
-                    rawCount == 1 -> "state 目录只有 1 份快照且与本机 deviceId 相同——很可能两台设备共用了同一份身份（sync_device_identity 被搬家/互传复制）。请检查本机「设备标识」是否与他机不同；本版本会自动检测指纹串货并重新生成"
-                    else -> "state 目录有 ${rawCount} 份快照，但没有 1 份与本机 deviceId 不同（可能是身份串货或快照损坏）"
+                    rawCount == 1 -> "state 目录只有 1 份快照且与本机 deviceId 相同——两台设备可能共用了同一份身份（sync_device_identity 被搬家/互传复制）。请对比本机「设备指纹」是否与他机不同"
+                    else -> "state 目录有 ${rawCount} 份快照，但没有 1 份与本机 deviceId 不同（可能是身份串货或快照损坏；请到「本机设备」页核对设备指纹）"
                 }
-                markChannelSynced(channel.id, "拉取完成 · $hint")
-                return@withContext StepResult(true, "远端暂无可导入的其它设备数据（$hint）", 0)
+                markChannelSynced(channel.id, "拉取未执行 · $hint")
+                return@withContext StepResult(false, hint, 0)
             }
 
             // 处理删除审批
             val approvalNote = processDeleteApprovals(fs, self)
 
             // 导入他机数据
-            var imported = 0
+            var importedDevices = 0
+            var importedRecords = 0
             val failed = mutableListOf<String>()
+            val skipped = mutableListOf<String>()
             if (channel.pullEnabled) {
                 for ((ident, snap) in others) {
-                    if (System.currentTimeMillis() - snap.updatedAt > 30L * 24 * 3600 * 1000) continue
-                    val r = runCatching {
-                        importFromSnapshot(
+                    // ★ v3.18.54 显式报告「被过期过滤」而不是静默 continue（子代理 P0-3）
+                    val ageMs = System.currentTimeMillis() - snap.updatedAt
+                    if (snap.updatedAt <= 0L) {
+                        skipped.add("${ident.deviceName}：快照缺 updatedAt")
+                        continue
+                    }
+                    if (ageMs > 30L * 24 * 3600 * 1000) {
+                        skipped.add("${ident.deviceName}：快照已 ${ageMs / 86400000} 天未更新，已跳过")
+                        continue
+                    }
+                    try {
+                        val rep = importFromSnapshot(
                             snap = snap,
                             applyProviders = channel.pullProviders,
                             applyModels = channel.pullModels,
                             applySettings = channel.pullSettings
                         )
+                        importedDevices++
+                        importedRecords += rep.total
+                        if (rep.errors.isNotEmpty()) failed.add("${ident.deviceName}(${rep.errors.first()})")
+                    } catch (e: Throwable) {
+                        failed.add("${ident.deviceName}(${e.message ?: e.javaClass.simpleName})")
                     }
-                    if (r.isSuccess) imported++ else failed.add(ident.deviceName)
                 }
             }
 
@@ -441,12 +525,15 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
             runCatching { fs.writeFile(p(SyncConst.FILE_DEVICE_TXT), buildLedgerText(self, others).toByteArray()) }
 
             val msg = buildString {
-                append("拉取成功：发现 ${others.size} 台，导入 $imported 台")
-                if (failed.isNotEmpty()) { append("，失败 ${failed.size} 台（"); append(failed.joinToString("、")); append("）") }
+                append("拉取完成：发现 ${others.size} 台，写入 $importedRecords 条（服务商/模型/设置）")
+                if (skipped.isNotEmpty()) { append("；跳过 ${skipped.size} 台（"); append(skipped.joinToString("；")); append("）") }
+                if (failed.isNotEmpty()) { append("；${failed.size} 台有异常（"); append(failed.joinToString("、")); append("）") }
                 if (approvalNote.isNotBlank()) { append("；"); append(approvalNote) }
             }
             markChannelSynced(channel.id, msg)
-            StepResult(failed.isEmpty(), msg, imported)
+            // ★ 真的写出了东西才算成功；连 1 条都没写入就明确标红（子代理 P0-2）
+            val realOk = failed.isEmpty() && importedRecords > 0
+            StepResult(realOk, msg, importedRecords)
         } catch (e: Exception) {
             markChannelSynced(channel.id, "拉取失败：${e.message}")
             StepResult(false, "拉取异常：${e.message}")
@@ -464,12 +551,15 @@ class SyncEngine(private val context: Context = GatewayApplication.getInstance()
         val stateFiles = runCatching {
             fs.listFiles(p(SyncConst.DIR_STATE)).filter { it.endsWith(".json") }
         }.getOrDefault(emptyList())
+        // ★ v3.18.54 跳过本机已退役的旧 id（身份自愈后残留的快照，否则会反复当外机导入）
+        val retired = retiredIds()
         val others = mutableListOf<Pair<DeviceIdentity, DeviceSnapshot>>()
         for (f in stateFiles) {
             val bytes = fs.readFile(p(SyncConst.DIR_STATE, f)) ?: continue
             runCatching {
                 val snap = json.decodeFromString(DeviceSnapshot.serializer(), bytes.toString(Charsets.UTF_8))
                 if (snap.deviceId.isBlank() || snap.deviceId == self.deviceId) return@runCatching
+                if (snap.deviceId in retired) return@runCatching
                 others.add(
                     DeviceIdentity(
                         deviceId = snap.deviceId,
